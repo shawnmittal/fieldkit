@@ -1,0 +1,819 @@
+#!/usr/bin/env bash
+# Gemma Portable: an offline Gemma 4 model with a terminal agent, in one folder.
+#
+# Runs in place. Nothing is installed, no root is needed, and nothing is written outside
+# this folder (see README.txt for the two documented exceptions). Start it with:
+#
+#     ./gemma            (or: bash gemma)
+#
+# Layout
+#   runtime/{cpu,cuda12,cuda13}/  llama.cpp with its own C library and loader
+#   models/                       the model (and its vision projector)
+#   opencode/, bin/, python/, lib/  the terminal agent, ripgrep, the document converter
+#   state/                        created on first run: sessions, logs, temporary files
+set -u
+
+if [ -z "${BASH_VERSION:-}" ]; then echo "gemma: run this with bash: bash gemma" >&2; exit 1; fi
+
+note() { printf '%s\n' "$*" >&2; }
+die()  { printf 'gemma: %s\n' "$*" >&2; exit 1; }
+
+self=${BASH_SOURCE[0]}
+while [ -L "$self" ]; do
+  target=$(readlink "$self")
+  case $target in /*) self=$target ;; *) self=$(dirname "$self")/$target ;; esac
+done
+BUNDLE=$(cd -P "$(dirname "$self")" && pwd) || die "cannot find my own folder"
+
+MODEL=$BUNDLE/models/model.gguf
+MMPROJ=$BUNDLE/models/mmproj.gguf
+OPENCODE=$BUNDLE/opencode/opencode
+PYTHON=$BUNDLE/python/bin/python3
+
+# ----------------------------------------------------------------------------- settings
+
+info() {  # value of a key in VERSION
+  local k v
+  [ -r "$BUNDLE/VERSION" ] || return 0
+  while IFS='=' read -r k v; do [ "$k" = "$1" ] && { printf '%s' "$v"; return 0; }; done < "$BUNDLE/VERSION"
+}
+
+usage() {
+  cat <<EOF
+Gemma Portable $(info version): $(info model_name), offline, in your terminal.
+
+  gemma                    chat in the current directory
+  gemma ask "question"     answer one question and exit (reads stdin if no question is given)
+  gemma add FILE...        make documents readable for the model: PDF, Word, PowerPoint, Excel,
+                           HTML, images and scans are converted to text under ./docs
+  gemma serve              run only the model server (OpenAI-compatible API), in the foreground
+  gemma status             show whether the model server is running
+  gemma stop               stop the model server
+  gemma doctor             check this machine: accelerator, driver, memory
+  gemma verify             check every file in this folder against its checksum (after copying)
+  gemma version
+
+Options
+  -w, --workspace DIR      work in DIR instead of the current directory
+  -c, --continue           chat: continue the last conversation
+  -f, --file FILE          ask: attach a file (text or image) to the question
+      --json               ask: print raw events as JSON lines
+      --yes                ask: allow the model to run shell commands without asking
+      --cpu | --gpu        force CPU or GPU (default: GPU when an NVIDIA driver is found)
+      --no-ocr             add: do not use the model to read scanned pages and images
+      --force              add: convert again even if the document was added before
+      --host H --port P    serve: listen address (default 127.0.0.1:8080)
+
+Environment
+  GEMMA_ACCEL     auto | cpu | gpu | cuda12 | cuda13      (default auto)
+  GEMMA_GPU       GPU index to use, or "all"                (default: the one with most free memory)
+  GEMMA_CTX       context window in tokens per conversation (default 131072 on GPU, 32768 on CPU)
+  GEMMA_THINK     on | off, model reasoning before answers  (default on for GPU, off for CPU)
+  GEMMA_THREADS   CPU threads                               (default: all physical cores)
+  GEMMA_VISION    on | off, load the vision projector       (default on)
+  GEMMA_STATE     where sessions, logs and temp files go    (default: state/ in this folder)
+  GEMMA_SERVER_URL, GEMMA_API_KEY
+                  use a model server that is already running (for example "gemma serve" on
+                  another machine) instead of starting one
+
+For "gemma" and "gemma serve", everything after "--" is passed unchanged to OpenCode or to
+llama-server.
+EOF
+}
+
+CMD=chat
+case ${1:-} in
+  chat|ask|add|serve|status|stop|doctor|verify|version|help|_server) CMD=$1; shift ;;
+  -h|--help) CMD=help; shift ;;
+  -v|--version) CMD=version; shift ;;
+esac
+
+WORKSPACE=
+ACCEL=${GEMMA_ACCEL:-auto}
+CONTINUE=0 JSON=0 YES=0 OCR=1 FORCE=0
+SERVE_HOST=${GEMMA_HOST:-127.0.0.1} SERVE_PORT=${GEMMA_PORT:-8080}
+FILES=() ARGS=() PASS=()
+while [ $# -gt 0 ]; do
+  case $1 in
+    -w|--workspace) [ $# -ge 2 ] || die "$1 needs a directory"; WORKSPACE=$2; shift 2 ;;
+    --workspace=*) WORKSPACE=${1#*=}; shift ;;
+    -c|--continue) CONTINUE=1; shift ;;
+    -f|--file) [ $# -ge 2 ] || die "$1 needs a file"; FILES+=("$2"); shift 2 ;;
+    --json) JSON=1; shift ;;
+    --yes) YES=1; shift ;;
+    --cpu) ACCEL=cpu; shift ;;
+    --gpu) ACCEL=gpu; shift ;;
+    --no-ocr) OCR=0; shift ;;
+    --force) FORCE=1; shift ;;
+    --host) [ $# -ge 2 ] || die "--host needs an address"; SERVE_HOST=$2; shift 2 ;;
+    --port) [ $# -ge 2 ] || die "--port needs a number"; SERVE_PORT=$2; shift 2 ;;
+    -h|--help) CMD=help; shift ;;
+    --) shift; if [ "$CMD" = ask ] || [ "$CMD" = add ]; then ARGS+=("$@"); else PASS=("$@"); fi; break ;;
+    -*) die "unknown option: $1 (try: gemma help; put -- before text that starts with a dash)" ;;
+    *) ARGS+=("$1"); shift ;;
+  esac
+done
+
+case $ACCEL in auto|cpu|gpu|cuda12|cuda13) ;; *) die "GEMMA_ACCEL must be auto, cpu, gpu, cuda12 or cuda13" ;; esac
+
+# ----------------------------------------------------------------------------- preflight
+
+[ "$(uname -s)" = Linux ] || die "this bundle runs on Linux only"
+[ "$(uname -m)" = x86_64 ] || die "this bundle is built for x86_64; this machine is $(uname -m)"
+
+run_loader() { "$BUNDLE/runtime/cpu/ld-linux-x86-64.so.2" --version >/dev/null 2>&1; }
+
+check_exec() {
+  [ -f "$BUNDLE/runtime/cpu/llama-server" ] && [ -f "$MODEL" ] || die "this folder is incomplete (runtime or model missing); copy it again"
+  run_loader && [ -x "$OPENCODE" ] && return 0
+  # Execute bits get lost when a folder is copied through a zip file or some file managers.
+  chmod u+x "$BUNDLE"/runtime/*/ld-linux-x86-64.so.2 "$BUNDLE"/runtime/*/llama-server \
+            "$OPENCODE" "$BUNDLE/bin/rg" "$PYTHON" 2>/dev/null
+  run_loader && [ -x "$OPENCODE" ] && return 0
+  cat >&2 <<EOF
+gemma: programs in this folder cannot be executed from here.
+
+The filesystem holding $BUNDLE
+is mounted without execute permission (noexec), or a security policy on this machine
+blocks programs it does not know. Copy the whole folder to a directory where you may run
+programs and start it there, for example:
+
+    cp -r "$BUNDLE" ~/gemma-portable && ~/gemma-portable/gemma
+
+or ask an administrator to mount the drive with the "exec" option.
+EOF
+  exit 126
+}
+
+# Can programs be started from directory $1? (false on filesystems mounted noexec)
+can_exec_in() {
+  local t=$1/.exec-test-$$ rc
+  printf '#!/bin/sh\nexit 0\n' > "$t" 2>/dev/null || return 1
+  chmod u+x "$t" 2>/dev/null
+  "$t" 2>/dev/null; rc=$?
+  rm -f "$t"
+  return $rc
+}
+
+# A private per-user directory outside the folder, on the first filesystem that allows
+# execution. Only used when the folder itself cannot be written to.
+scratch_dir() {
+  local base dir
+  for base in "${XDG_RUNTIME_DIR:-}" /tmp /var/tmp /dev/shm; do
+    [ -n "$base" ] && [ -d "$base" ] && [ -w "$base" ] || continue
+    dir=$base/gemma-portable-$(id -u)
+    mkdir -p "$dir" 2>/dev/null && [ -O "$dir" ] && chmod 700 "$dir" 2>/dev/null && can_exec_in "$dir" && { echo "$dir"; return 0; }
+  done
+  return 1
+}
+
+# State: inside the folder when it is writable, otherwise a per-user temporary directory.
+STATE_EPHEMERAL=0
+pick_state() {
+  if [ -n "${GEMMA_STATE:-}" ]; then
+    STATE=$GEMMA_STATE
+  elif mkdir -p "$BUNDLE/state" 2>/dev/null && [ -w "$BUNDLE/state" ]; then
+    STATE=$BUNDLE/state
+  else
+    STATE=$(scratch_dir) || die "this folder is read-only and no temporary directory allows running programs.
+Set GEMMA_STATE to a directory you can write to, on a filesystem that is not mounted noexec."
+    STATE_EPHEMERAL=1
+  fi
+  mkdir -p "$STATE" 2>/dev/null || die "cannot create the state directory $STATE (set GEMMA_STATE to a writable directory)"
+  STATE=$(cd -P "$STATE" && pwd)
+  RUN=$STATE/run
+  mkdir -p "$RUN/sessions" "$STATE/logs" "$STATE/tmp" "$STATE/config/opencode" "$STATE/data" "$STATE/cache" "$STATE/xdg-state" \
+    || die "cannot write to $STATE"
+  chmod 700 "$STATE" 2>/dev/null
+  SERVER_FILE=$RUN/server
+  SERVER_LOG=$STATE/logs/server.log
+}
+
+pick_workspace() {
+  if [ -z "$WORKSPACE" ]; then
+    WORKSPACE=$PWD
+    # Started from inside the bundle (double-click, or cd to the USB drive): keep the user's
+    # files apart from the program files.
+    case $WORKSPACE/ in "$BUNDLE"/*)
+      WORKSPACE=$BUNDLE/workspace
+      [ -d "$WORKSPACE" ] || mkdir -p "$WORKSPACE" 2>/dev/null || die "cannot create $WORKSPACE; use -w DIR to choose a working directory"
+    esac
+  fi
+  [ -d "$WORKSPACE" ] || die "no such directory: $WORKSPACE"
+  WORKSPACE=$(cd -P "$WORKSPACE" && pwd)
+}
+
+# ----------------------------------------------------------------------------- small tools
+
+# http_get HOST PORT PATH [KEY]: prints the body, succeeds only on status 200. Pure bash, so
+# the bundle does not depend on curl or wget being present.
+http_get() {
+  (
+    exec 2>/dev/null
+    exec 9<>"/dev/tcp/$1/$2" || exit 1
+    printf 'GET %s HTTP/1.0\r\nHost: %s\r\n' "$3" "$1" >&9
+    [ -n "${4:-}" ] && printf 'Authorization: Bearer %s\r\n' "$4" >&9
+    printf '\r\n' >&9
+    IFS= read -r -t 20 status <&9 || exit 1
+    while IFS= read -r -t 20 line <&9; do [ "$line" = $'\r' ] || [ -z "$line" ] && break; done
+    case $status in *" 200"*) cat <&9; exit 0 ;; *) exit 1 ;; esac
+  )
+}
+
+port_free() { ! (exec 2>/dev/null; exec 9<>"/dev/tcp/127.0.0.1/$1") ; }
+
+random_hex() { od -An -N"$1" -tx1 /dev/urandom 2>/dev/null | tr -d ' \n'; }
+
+lock() {
+  local tries=0 holder
+  until mkdir "$RUN/lock" 2>/dev/null; do
+    holder=$(cat "$RUN/lock/pid" 2>/dev/null)
+    if [ -n "$holder" ] && ! kill -0 "$holder" 2>/dev/null; then rm -rf "$RUN/lock"; continue; fi
+    tries=$((tries + 1))
+    [ $tries -gt 300 ] && { rm -rf "$RUN/lock"; continue; }
+    sleep 0.2
+  done
+  echo $$ > "$RUN/lock/pid"
+}
+unlock() { rm -rf "$RUN/lock"; }
+
+server_get() {  # value of a key in the server file
+  local k v
+  [ -r "$SERVER_FILE" ] || return 1
+  while IFS='=' read -r k v; do [ "$k" = "$1" ] && { printf '%s' "$v"; return 0; }; done < "$SERVER_FILE"
+  return 1
+}
+
+server_alive() {
+  local pid cmdline
+  pid=$(server_get pid) || return 1
+  [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null || return 1
+  # Guard against a recycled pid after a reboot or crash.
+  cmdline=$(tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null)
+  case $cmdline in *llama-server*) return 0 ;; esac
+  return 1
+}
+
+mem_gb() {  # MemTotal or MemAvailable, in GiB
+  local k v _
+  while read -r k v _; do [ "$k" = "$1:" ] && { echo $((v / 1048576)); return; }; done < /proc/meminfo
+  echo 0
+}
+
+file_gb10() {  # file size in tenths of a GiB
+  local s; s=$(stat -c %s "$1" 2>/dev/null || echo 0); echo $((s / 107374182))
+}
+
+# ----------------------------------------------------------------------------- accelerator
+
+nvidia_driver() {
+  local line
+  [ -r /proc/driver/nvidia/version ] || return 1
+  while IFS= read -r line; do
+    case $line in NVRM*) if [[ $line =~ ([0-9]{3,})\.[0-9]+(\.[0-9]+)? ]]; then echo "${BASH_REMATCH[0]}"; return 0; fi ;; esac
+  done < /proc/driver/nvidia/version
+  return 1
+}
+
+# The NVIDIA user-space driver library must come from the host: it has to match the kernel module.
+nvidia_libdir() {
+  local d p old_ifs
+  if [ -n "${GEMMA_NVIDIA_LIBDIR:-}" ]; then echo "$GEMMA_NVIDIA_LIBDIR"; return 0; fi
+  old_ifs=$IFS; IFS=:
+  for d in ${LD_LIBRARY_PATH:-}; do [ -e "$d/libcuda.so.1" ] && { IFS=$old_ifs; echo "$d"; return 0; }; done
+  IFS=$old_ifs
+  for d in /usr/lib64 /usr/lib/x86_64-linux-gnu /lib64 /lib/x86_64-linux-gnu /usr/lib \
+           /usr/lib64/nvidia /usr/lib/nvidia /usr/lib/x86_64-linux-gnu/nvidia/current \
+           /usr/local/nvidia/lib64 /usr/local/nvidia/lib /usr/lib/wsl/lib /opt/nvidia/lib64 \
+           /run/opengl-driver/lib; do
+    [ -e "$d/libcuda.so.1" ] && { echo "$d"; return 0; }
+  done
+  for p in /sbin/ldconfig /usr/sbin/ldconfig; do
+    [ -x "$p" ] || continue
+    d=$("$p" -p 2>/dev/null | while IFS= read -r line; do
+          case $line in *libcuda.so.1*x86-64*"=> "*) echo "${line##*=> }"; break ;; esac
+        done)
+    [ -n "$d" ] && { dirname "$d"; return 0; }
+  done
+  return 1
+}
+
+# A directory holding links to just the NVIDIA libraries, so that nothing else from the host's
+# library directory can be picked up by the bundled runtime. Falls back to the host directory.
+GPU_LIBS=
+make_gpu_libs() {
+  local src=$1 dir f n=0
+  for dir in "$RUN/gpu-libs" "${XDG_RUNTIME_DIR:-/tmp}/gemma-gpu-libs-$(id -u)"; do
+    rm -rf "$dir" 2>/dev/null
+    mkdir -p "$dir" 2>/dev/null || continue
+    n=0
+    for f in "$src"/libcuda.so* "$src"/libnvidia*.so* "$src"/libnvcuvid.so*; do
+      [ -e "$f" ] || continue
+      ln -s "$f" "$dir/${f##*/}" 2>/dev/null || { n=0; break; }
+      n=$((n + 1))
+    done
+    [ $n -gt 0 ] && { GPU_LIBS=$dir; return 0; }
+    rm -rf "$dir" 2>/dev/null
+  done
+  GPU_LIBS=$src
+}
+
+drop_gpu_libs() {
+  case $GPU_LIBS in */gemma-gpu-libs-*|"$RUN"/gpu-libs) rm -rf "$GPU_LIBS" 2>/dev/null ;; esac
+  GPU_LIBS=
+}
+
+runtime_cmd() {  # runtime_cmd RUNTIME: fills RT_CMD with the loader invocation for llama-server
+  local rt=$BUNDLE/runtime/$1 path
+  path=$rt
+  [ "$1" != cpu ] && [ -n "$GPU_LIBS" ] && path=$rt:$GPU_LIBS
+  RT_CMD=("$rt/ld-linux-x86-64.so.2" --inhibit-cache --library-path "$path" --argv0 llama-server "$rt/llama-server")
+}
+
+# list_gpus RUNTIME: prints "name total_mib free_mib description" per device the runtime can use
+list_gpus() {
+  local line
+  runtime_cmd "$1"
+  env -u LD_PRELOAD -u LD_LIBRARY_PATH OPENSSL_CONF=/dev/null "${RT_CMD[@]}" --list-devices 2>/dev/null | while IFS= read -r line; do
+    if [[ $line =~ ^[[:space:]]*(CUDA[0-9]+):[[:space:]]*(.*)[[:space:]]\(([0-9]+)[[:space:]]MiB,[[:space:]]*([0-9]+)[[:space:]]MiB[[:space:]]free\) ]]; then
+      echo "${BASH_REMATCH[1]} ${BASH_REMATCH[3]} ${BASH_REMATCH[4]} ${BASH_REMATCH[2]}"
+    fi
+  done
+}
+
+# Decide RUNTIME (cpu|cuda12|cuda13) and DEVICE (CUDAn, or empty for all / cpu).
+RUNTIME=cpu DEVICE= DEVICE_DESC= DRIVER= WHY_CPU=
+pick_accel() {
+  local want=$ACCEL libdir major candidates rt gpus best_free=-1 name total free desc need
+  RUNTIME=cpu DEVICE= DEVICE_DESC=
+  [ "$want" = cpu ] && { WHY_CPU="CPU was requested"; return 0; }
+
+  DRIVER=$(nvidia_driver) || {
+    WHY_CPU="no NVIDIA driver is loaded on this machine"
+    [ "$want" = auto ] && return 0
+    die "GPU requested but $WHY_CPU"
+  }
+  libdir=$(nvidia_libdir) || {
+    WHY_CPU="NVIDIA driver $DRIVER is loaded but libcuda.so.1 was not found (set GEMMA_NVIDIA_LIBDIR)"
+    [ "$want" = auto ] && { note "gemma: $WHY_CPU; using the CPU."; return 0; }
+    die "$WHY_CPU"
+  }
+  make_gpu_libs "$libdir"
+
+  major=${DRIVER%%.*}
+  case $want in
+    cuda12|cuda13) candidates=$want ;;
+    *) if [ "$major" -ge 580 ]; then candidates="cuda13 cuda12"
+       elif [ "$major" -ge 570 ]; then candidates="cuda12"
+       else
+         WHY_CPU="NVIDIA driver $DRIVER is too old (570 or newer is needed)"
+         drop_gpu_libs
+         [ "$want" = auto ] && { note "gemma: $WHY_CPU; using the CPU."; return 0; }
+         die "$WHY_CPU"
+       fi ;;
+  esac
+
+  for rt in $candidates; do
+    [ -d "$BUNDLE/runtime/$rt" ] || continue
+    gpus=$(list_gpus "$rt")
+    [ -n "$gpus" ] || continue
+    RUNTIME=$rt
+    if [ "${GEMMA_GPU:-}" = all ]; then
+      DEVICE= DEVICE_DESC="all GPUs"
+    elif [ -n "${GEMMA_GPU:-}" ]; then
+      DEVICE=CUDA$GEMMA_GPU
+      while read -r name total free desc; do [ "$name" = "$DEVICE" ] && best_free=$free DEVICE_DESC="$desc, $((free / 1024)) of $((total / 1024)) GiB free"; done <<< "$gpus"
+      [ -n "$DEVICE_DESC" ] || die "GEMMA_GPU=$GEMMA_GPU: no such GPU. Available:"$'\n'"$gpus"
+    else
+      while read -r name total free desc; do
+        if [ "$free" -gt "$best_free" ]; then best_free=$free DEVICE=$name DEVICE_DESC="$desc, $((free / 1024)) of $((total / 1024)) GiB free"; fi
+      done <<< "$gpus"
+    fi
+    # The weights alone must fit, or loading is certain to fail (the context needs more on top).
+    need=$(stat -c %s "$MODEL" 2>/dev/null || echo 0)
+    [ "${GEMMA_VISION:-on}" != off ] && [ -f "$MMPROJ" ] && need=$(( need + $(stat -c %s "$MMPROJ" 2>/dev/null || echo 0) ))
+    need=$(( need / 1048576 ))
+    if [ "$want" = auto ] && [ -n "$DEVICE" ] && [ "$best_free" -lt "$need" ]; then
+      WHY_CPU="$DEVICE ($DEVICE_DESC) does not have the $(( need / 1024 + 1 )) GiB the model needs"
+      note "gemma: $WHY_CPU; using the CPU. (GEMMA_GPU=N picks another GPU, --gpu insists.)"
+      RUNTIME=cpu DEVICE= DEVICE_DESC=
+      drop_gpu_libs
+    fi
+    return 0
+  done
+
+  WHY_CPU="NVIDIA driver $DRIVER is loaded but no usable GPU was found"
+  drop_gpu_libs
+  [ "$want" = auto ] && { note "gemma: $WHY_CPU; using the CPU."; return 0; }
+  die "$WHY_CPU"
+}
+
+# ----------------------------------------------------------------------------- model server
+
+HOST=127.0.0.1 PORT= KEY= CTX=
+
+server_args() {  # fills SERVER_ARGS for the chosen runtime
+  local slots think cache ctx
+  if [ "$RUNTIME" = cpu ]; then
+    ctx=${GEMMA_CTX:-32768} think=${GEMMA_THINK:-off} cache=2048
+  else
+    ctx=${GEMMA_CTX:-131072} think=${GEMMA_THINK:-on} cache=8192
+  fi
+  slots=${GEMMA_SLOTS:-2}
+  case $ctx in ''|*[!0-9]*) die "GEMMA_CTX must be a number of tokens" ;; esac
+  # --no-kv-unified with an explicit total gives every slot exactly $ctx tokens.
+  SERVER_ARGS=(--model "$MODEL" --alias gemma
+               --ctx-size $((ctx * slots)) --parallel "$slots" --no-kv-unified
+               --cache-ram "$cache" --jinja --no-webui --offline)
+  case $think in on) SERVER_ARGS+=(--reasoning on) ;; off) SERVER_ARGS+=(--reasoning off) ;; *) die "GEMMA_THINK must be on or off" ;; esac
+  if [ "${GEMMA_VISION:-on}" != off ] && [ -f "$MMPROJ" ]; then SERVER_ARGS+=(--mmproj "$MMPROJ"); fi
+  [ -n "${GEMMA_THREADS:-}" ] && SERVER_ARGS+=(--threads "$GEMMA_THREADS")
+  if [ "$RUNTIME" = cpu ]; then
+    SERVER_ARGS+=(--n-gpu-layers 0)
+  else
+    SERVER_ARGS+=(--n-gpu-layers all)
+    [ -n "$DEVICE" ] && SERVER_ARGS+=(--device "$DEVICE")
+  fi
+}
+
+describe_accel() {
+  if [ "$RUNTIME" = cpu ]; then echo "CPU ($(nproc 2>/dev/null || echo '?') threads available, $(mem_gb MemTotal) GiB RAM)"
+  else echo "GPU ${DEVICE:+$DEVICE }($DEVICE_DESC; driver $DRIVER, runtime $RUNTIME)"; fi
+}
+
+warn_memory() {
+  [ "$RUNTIME" = cpu ] || return 0
+  local need10 have
+  need10=$(( $(file_gb10 "$MODEL") + 30 ))
+  [ "${GEMMA_VISION:-on}" != off ] && [ -f "$MMPROJ" ] && need10=$(( need10 + $(file_gb10 "$MMPROJ") ))
+  have=$(mem_gb MemTotal)
+  if [ $((have * 10)) -lt "$need10" ]; then
+    note "gemma: this machine has $have GiB of RAM and the model needs about $(( (need10 + 9) / 10 )) GiB."
+    note "       It will start, but it will read from disk constantly and be very slow."
+  fi
+}
+
+start_server() {
+  local i pid
+  pick_accel
+  server_args
+  warn_memory
+  KEY=$(random_hex 24); [ -n "$KEY" ] || KEY=k$RANDOM$RANDOM$RANDOM$RANDOM
+  for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+    PORT=$((20000 + RANDOM % 20000))
+    port_free "$PORT" && break
+  done
+  runtime_cmd "$RUNTIME"
+  [ -f "$SERVER_LOG" ] && mv -f "$SERVER_LOG" "$SERVER_LOG.1" 2>/dev/null
+  note "Starting $(info model_name) on $(describe_accel)"
+  # Own session so that closing one terminal or pressing Ctrl-C does not take the server away
+  # from other gemma sessions using it.
+  local detach=()
+  command -v setsid >/dev/null 2>&1 && detach=(setsid)
+  env -u LD_PRELOAD -u LD_LIBRARY_PATH LLAMA_API_KEY="$KEY" OPENSSL_CONF=/dev/null LLAMA_CACHE="$STATE/cache/llama" \
+    "${detach[@]}" "${RT_CMD[@]}" "${SERVER_ARGS[@]}" --host 127.0.0.1 --port "$PORT" \
+    > "$SERVER_LOG" 2>&1 < /dev/null &
+  pid=$!
+  ( umask 077
+    printf 'pid=%s\nport=%s\nkey=%s\nruntime=%s\ndevice=%s\ngpu_libs=%s\nstarted=%s\n' \
+      "$pid" "$PORT" "$KEY" "$RUNTIME" "$DEVICE" "$GPU_LIBS" "$(date +%s)" > "$SERVER_FILE" )
+}
+
+stop_server() {
+  local pid libs i
+  pid=$(server_get pid) || return 0
+  libs=$(server_get gpu_libs)
+  if server_alive; then
+    kill "$pid" 2>/dev/null
+    for i in $(seq 1 50); do kill -0 "$pid" 2>/dev/null || break; sleep 0.2; done
+    kill -0 "$pid" 2>/dev/null && kill -9 "$pid" 2>/dev/null
+  fi
+  rm -f "$SERVER_FILE"
+  case $libs in */gemma-gpu-libs-*|"$RUN"/gpu-libs) rm -rf "$libs" 2>/dev/null ;; esac
+}
+
+wait_ready() {
+  local pid start now waited=0 limit=${GEMMA_START_TIMEOUT:-1800} tty=0 props
+  pid=$(server_get pid); PORT=$(server_get port); KEY=$(server_get key)
+  [ -t 2 ] && tty=1
+  start=$(date +%s)
+  until http_get 127.0.0.1 "$PORT" /health >/dev/null; do
+    if ! kill -0 "$pid" 2>/dev/null; then
+      [ $tty = 1 ] && printf '\r\033[K' >&2
+      note "gemma: the model server stopped while starting. Last lines of its log:"
+      tail -n 15 "$SERVER_LOG" >&2
+      note "Full log: $SERVER_LOG"
+      [ "$(server_get runtime)" != cpu ] && note "To run on the CPU instead: gemma --cpu      To pick another GPU: GEMMA_GPU=1 gemma"
+      rm -f "$SERVER_FILE"
+      return 1
+    fi
+    now=$(date +%s); waited=$((now - start))
+    [ $waited -ge "$limit" ] && { note "gemma: the model did not finish loading in $limit s (see $SERVER_LOG)"; return 1; }
+    if [ $tty = 1 ]; then
+      if [ $waited -lt 20 ]; then printf '\rLoading the model... %ds' "$waited" >&2
+      else printf '\rLoading the model... %ds (the first start reads %s GiB from the drive)' "$waited" "$(( ($(file_gb10 "$MODEL") + 5) / 10 ))" >&2; fi
+    fi
+    sleep 1
+  done
+  [ $tty = 1 ] && [ $waited -gt 0 ] && printf '\r\033[K' >&2
+  props=$(http_get 127.0.0.1 "$PORT" /props "$KEY")
+  if [[ $props =~ \"n_ctx\":([0-9]+) ]]; then CTX=${BASH_REMATCH[1]}; else CTX=${GEMMA_CTX:-32768}; fi
+  RUNTIME=$(server_get runtime)
+  return 0
+}
+
+SESSION_PID=${GEMMA_SESSION_PID:-$$}
+
+ensure_server() {
+  if [ -n "${GEMMA_SERVER_URL:-}" ]; then use_remote_server; return; fi
+  lock
+  if server_alive; then
+    [ "$ACCEL" != auto ] && [ "$CMD" != _server ] && note "gemma: using the model server that is already running ($(server_get runtime)); 'gemma stop' first to change the accelerator."
+  else
+    rm -f "$SERVER_FILE"
+    start_server
+  fi
+  : > "$RUN/sessions/$SESSION_PID"
+  unlock
+  wait_ready || exit 1
+  BASE_URL=http://127.0.0.1:$PORT/v1
+}
+
+use_remote_server() {
+  local url=${GEMMA_SERVER_URL%/} rest hostport
+  url=${url%/v1}
+  BASE_URL=$url/v1
+  KEY=${GEMMA_API_KEY:-none}
+  CTX=${GEMMA_CTX:-32768}
+  RUNTIME=remote
+  case $url in
+    http://*)
+      rest=${url#http://}; hostport=${rest%%/*}
+      HOST=${hostport%%:*}; PORT=${hostport##*:}; [ "$PORT" = "$hostport" ] && PORT=80
+      local props
+      props=$(http_get "$HOST" "$PORT" /props "$KEY") || die "cannot reach the model server at $url"
+      [ -z "${GEMMA_CTX:-}" ] && [[ $props =~ \"n_ctx\":([0-9]+) ]] && CTX=${BASH_REMATCH[1]} ;;
+  esac
+}
+
+session_end() {
+  [ -n "${GEMMA_SERVER_URL:-}" ] && return 0
+  local f p live=0
+  lock
+  rm -f "$RUN/sessions/$SESSION_PID"
+  for f in "$RUN/sessions"/*; do
+    [ -e "$f" ] || continue
+    p=${f##*/}
+    if kill -0 "$p" 2>/dev/null; then live=1; else rm -f "$f"; fi
+  done
+  [ $live = 0 ] && stop_server
+  unlock
+  [ $live = 0 ] && rm -rf "$STATE/tmp"/* "$STATE/tmp"/.[!.]* 2>/dev/null
+  return 0
+}
+
+# ----------------------------------------------------------------------------- OpenCode
+
+# The configuration is handed to OpenCode through the environment, per session, so that
+# sessions sharing this folder never rewrite each other's settings.
+opencode_config() {  # $1: chat | ask
+  local out rules input='"text"' name
+  out=$((CTX / 4)); [ $out -gt 16384 ] && out=16384; [ $out -lt 2048 ] && out=2048
+  [ "${GEMMA_VISION:-on}" != off ] && [ -f "$MMPROJ" ] && input='"text","image"'
+  name="$(info model_name) (local, $RUNTIME)"
+  if [ "$1" = ask ]; then
+    rules='{"action":"question","resource":"*","effect":"deny"},{"action":"subagent","resource":"*","effect":"deny"}'
+    [ $YES = 1 ] || rules=$rules',{"action":"shell","resource":"*","effect":"deny"}'
+  else
+    rules='{"action":"shell","resource":"*","effect":"ask"},{"action":"external_directory","resource":"*","effect":"ask"}'
+  fi
+  rules=$rules',{"action":"webfetch","resource":"*","effect":"deny"},{"action":"websearch","resource":"*","effect":"deny"},{"action":"browser","resource":"*","effect":"deny"}'
+  cat <<EOF
+{
+  "model": "local/gemma",
+  "small_model": "local/gemma",
+  "update": "disable",
+  "autoupdate": false,
+  "share": "disabled",
+  "lsp": false,
+  "websearch": false,
+  "enabled_providers": ["local"],
+  "permissions": [$rules],
+  "providers": {
+    "local": {
+      "name": "This machine",
+      "package": "@opencode/ai/providers/openai-compatible",
+      "settings": { "baseURL": "$BASE_URL", "apiKey": "$KEY", "timeout": false, "headerTimeout": false, "chunkTimeout": false },
+      "compatibility": { "reasoningField": "reasoning_content" },
+      "models": {
+        "gemma": {
+          "name": "$name",
+          "limit": { "context": $CTX, "output": $out },
+          "capabilities": { "tools": true, "input": [$input] }
+        }
+      }
+    }
+  }
+}
+EOF
+}
+
+opencode_dirs() {  # keep everything OpenCode writes inside the state directory
+  export XDG_CONFIG_HOME=$STATE/config XDG_DATA_HOME=$STATE/data XDG_CACHE_HOME=$STATE/cache XDG_STATE_HOME=$STATE/xdg-state
+  # OpenCode unpacks native helpers into TMPDIR and loads them, so it must allow execution;
+  # /tmp often does not on hardened hosts.
+  if can_exec_in "$STATE/tmp"; then export TMPDIR=$STATE/tmp
+  else TMPDIR=$(scratch_dir) || return 1; export TMPDIR
+  fi
+}
+
+opencode_env() {
+  opencode_dirs || die "OpenCode needs a temporary directory that allows running programs, and $STATE/tmp does not.
+Set GEMMA_STATE to a directory on a filesystem that is not mounted noexec."
+  export OPENCODE_DISABLE_MODELS_FETCH=1 OPENCODE_DISABLE_AUTOUPDATE=1 OPENCODE_DISABLE_CLAUDE_CODE=1
+  export OPENCODE_RIPGREP_PATH=$BUNDLE/bin/rg
+  export PATH=$BUNDLE/bin:$PATH
+  export NO_PROXY=127.0.0.1,localhost${NO_PROXY:+,$NO_PROXY} no_proxy=127.0.0.1,localhost${no_proxy:+,$no_proxy}
+  export GEMMA_HOME=$BUNDLE
+  cp -f "$BUNDLE/config/AGENTS.md" "$STATE/config/opencode/AGENTS.md" 2>/dev/null
+  OPENCODE_CONFIG_CONTENT=$(opencode_config "$1")
+  export OPENCODE_CONFIG_CONTENT
+}
+
+begin_session() {
+  check_exec
+  pick_state
+  pick_workspace
+  [ $STATE_EPHEMERAL = 1 ] && note "gemma: $BUNDLE is read-only; conversations are kept in $STATE until reboot (set GEMMA_STATE to keep them)."
+  trap 'session_end' EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM HUP
+}
+
+# ----------------------------------------------------------------------------- commands
+
+cmd_chat() {
+  local args=(--standalone)
+  begin_session
+  ensure_server
+  opencode_env chat
+  [ $CONTINUE = 1 ] && args+=(--continue)
+  cd "$WORKSPACE" || exit 1
+  "$OPENCODE" "${args[@]}" ${PASS[@]+"${PASS[@]}"} ${ARGS[@]+"${ARGS[@]}"}
+}
+
+cmd_ask() {
+  local question args=(run --standalone --auto) f
+  if [ ${#ARGS[@]} -gt 0 ]; then question="${ARGS[*]}"
+  elif [ ! -t 0 ]; then question=$(cat)
+  else die 'what is the question?   gemma ask "..."'; fi
+  [ -n "$question" ] || die "the question is empty"
+  begin_session
+  ensure_server
+  opencode_env ask
+  [ $JSON = 1 ] && args+=(--format json)
+  [ $CONTINUE = 1 ] && args+=(--continue)
+  for f in ${FILES[@]+"${FILES[@]}"}; do
+    case $f in /*) ;; *) f=$PWD/$f ;; esac
+    [ -f "$f" ] || die "no such file: $f"
+    args+=(--file "$f")
+  done
+  cd "$WORKSPACE" || exit 1
+  "$OPENCODE" "${args[@]}" ${PASS[@]+"${PASS[@]}"} "$question" < /dev/null
+}
+
+cmd_add() {
+  local args=()
+  [ ${#ARGS[@]} -gt 0 ] || die "which files?   gemma add report.pdf notes.docx scans/"
+  begin_session
+  [ -x "$PYTHON" ] || die "the document converter is missing from this folder"
+  if [ $OCR = 0 ] || [ "${GEMMA_VISION:-on}" = off ] || [ ! -f "$MMPROJ" ]; then args+=(--no-vision); fi
+  [ $FORCE = 1 ] && args+=(--force)
+  export GEMMA_SESSION_PID=$$ GEMMA_ACCEL=$ACCEL
+  # The cache and temp settings matter: onnxruntime (file-type detection) drops a device-id
+  # file into the cache directory and a session file into the temp directory when it loads.
+  XDG_CACHE_HOME=$STATE/cache TMPDIR=$STATE/tmp PYTHONDONTWRITEBYTECODE=1 "$PYTHON" -I -B "$BUNDLE/lib/ingest.py" \
+    --workspace "$WORKSPACE" --launcher "$BUNDLE/gemma" ${args[@]+"${args[@]}"} -- "${ARGS[@]}"
+}
+
+# Used by the document converter when it meets a scanned page: start (or join) the model
+# server on behalf of the running "gemma add" and print where it is.
+cmd_server_internal() {
+  pick_state
+  ensure_server
+  printf '%s %s\n' "$BASE_URL" "$KEY"
+}
+
+cmd_serve() {
+  check_exec
+  pick_state
+  pick_accel
+  server_args
+  warn_memory
+  KEY=${GEMMA_API_KEY:-}
+  case $SERVE_HOST in
+    127.*|localhost|::1) ;;
+    *) [ -n "$KEY" ] || { KEY=$(random_hex 24); note "API key for clients (set GEMMA_API_KEY to choose your own): $KEY"; } ;;
+  esac
+  runtime_cmd "$RUNTIME"
+  note "Serving $(info model_name) on $(describe_accel)"
+  note "OpenAI-compatible API: http://$SERVE_HOST:$SERVE_PORT/v1     stop with Ctrl-C"
+  [ -n "$KEY" ] && export LLAMA_API_KEY=$KEY
+  local pid rc=0 stopped=0
+  env -u LD_PRELOAD -u LD_LIBRARY_PATH OPENSSL_CONF=/dev/null LLAMA_CACHE="$STATE/cache/llama" \
+    "${RT_CMD[@]}" "${SERVER_ARGS[@]}" --host "$SERVE_HOST" --port "$SERVE_PORT" ${PASS[@]+"${PASS[@]}"} < /dev/null &
+  pid=$!
+  trap 'stopped=1; kill "$pid" 2>/dev/null' INT TERM HUP
+  while kill -0 "$pid" 2>/dev/null; do wait "$pid"; rc=$?; done
+  drop_gpu_libs
+  [ $stopped = 1 ] && return 0
+  return $rc
+}
+
+cmd_verify() {
+  [ -r "$BUNDLE/MANIFEST.sha256" ] || die "MANIFEST.sha256 is missing from this folder"
+  command -v sha256sum >/dev/null 2>&1 || die "sha256sum is not available on this machine"
+  echo "Checking every file against MANIFEST.sha256 (this reads the whole folder)..."
+  if (cd "$BUNDLE" && sha256sum --quiet -c MANIFEST.sha256); then echo "All files are intact."
+  else echo "Some files are damaged or missing; copy the folder again."; return 1; fi
+}
+
+cmd_status() {
+  pick_state
+  if server_alive; then
+    local f n=0
+    for f in "$RUN/sessions"/*; do [ -e "$f" ] && kill -0 "${f##*/}" 2>/dev/null && n=$((n + 1)); done
+    echo "Model server running: pid $(server_get pid), port $(server_get port), runtime $(server_get runtime)$( d=$(server_get device); [ -n "$d" ] && echo " on $d"), $n session(s)."
+    echo "Log: $SERVER_LOG"
+  else
+    echo "Model server not running. It starts with 'gemma' and stops when the last session ends."
+  fi
+}
+
+cmd_stop() {
+  pick_state
+  lock
+  if server_alive; then stop_server; echo "Model server stopped."; else rm -f "$SERVER_FILE"; echo "Model server was not running."; fi
+  unlock
+}
+
+cmd_doctor() {
+  local ok=1 rt gpus
+  echo "Gemma Portable $(info version)"
+  echo "  folder       $BUNDLE"
+  echo "  model        $(info model_name), $(( ($(file_gb10 "$MODEL") + 5) / 10 )) GiB$( [ -f "$MMPROJ" ] && echo ', with vision')"
+  echo "  components   llama.cpp $(info llama_cpp), OpenCode $(info opencode)"
+  echo "  machine      $(uname -r), $(nproc 2>/dev/null || echo '?') CPU threads, $(mem_gb MemTotal) GiB RAM ($(mem_gb MemAvailable) GiB available)"
+  if run_loader; then echo "  execution    ok"; else echo "  execution    BLOCKED: programs cannot be run from this folder (noexec mount or security policy)"; ok=0; fi
+  [ -x "$OPENCODE" ] || { echo "  opencode     not executable"; ok=0; }
+  if [ $ok = 1 ]; then
+    pick_state
+    echo "  state        $STATE$( [ $STATE_EPHEMERAL = 1 ] && echo '  (temporary: this folder is read-only)')"
+    if DRIVER=$(nvidia_driver); then
+      echo "  nvidia       driver $DRIVER"
+      if rt=$(nvidia_libdir); then
+        echo "  libcuda      $rt/libcuda.so.1"
+        make_gpu_libs "$rt"
+        for rt in cuda13 cuda12; do
+          gpus=$(list_gpus $rt)
+          if [ -n "$gpus" ]; then echo "  $rt       works; devices:"; echo "$gpus" | while read -r n t f d; do echo "                 $n  $d  ${f} of ${t} MiB free"; done
+          else echo "  $rt       no devices (needs driver $( [ $rt = cuda13 ] && echo 580 || echo 570 ) or newer)"; fi
+        done
+        drop_gpu_libs
+      else
+        echo "  libcuda      NOT FOUND (set GEMMA_NVIDIA_LIBDIR to the directory holding libcuda.so.1)"
+      fi
+    else
+      echo "  nvidia       no driver loaded"
+    fi
+    ACCEL=${GEMMA_ACCEL:-auto}
+    ( pick_accel 2>/dev/null; echo "  will use     $(describe_accel)"
+      [ "$RUNTIME" = cpu ] && [ -n "$DRIVER" ] && echo "               because $WHY_CPU"
+      warn_memory 2>&1 | sed -e 's/^gemma: /               WARNING: /;t' -e 's/^       /               /'
+      drop_gpu_libs )
+    env -u LD_PRELOAD -u LD_LIBRARY_PATH "$BUNDLE/runtime/cpu/ld-linux-x86-64.so.2" --inhibit-cache --library-path "$BUNDLE/runtime/cpu" \
+      --argv0 llama-server "$BUNDLE/runtime/cpu/llama-server" --version >/dev/null 2>&1 \
+      && echo "  cpu runtime  ok" || { echo "  cpu runtime  FAILED to start"; ok=0; }
+    if ! ( opencode_dirs ) 2>/dev/null; then
+      echo "  opencode     no temporary directory that allows running programs (see GEMMA_STATE)"; ok=0
+    elif ( opencode_dirs; "$OPENCODE" --version >/dev/null 2>&1 ); then echo "  opencode     ok"
+    else echo "  opencode     FAILED to start (needs glibc 2.17 or newer on the host)"; ok=0
+    fi
+    [ -x "$PYTHON" ] && XDG_CACHE_HOME=$STATE/cache TMPDIR=$STATE/tmp "$PYTHON" -I -B -c 'import markitdown, pypdfium2' 2>/dev/null && echo "  converter    ok" || echo "  converter    not working ('gemma add' is unavailable; chat still works)"
+  fi
+  [ $ok = 1 ] && echo "Ready." || { echo "Not ready, see above."; return 1; }
+}
+
+case $CMD in
+  help) usage ;;
+  version) echo "Gemma Portable $(info version) ($(info model_name); llama.cpp $(info llama_cpp); OpenCode $(info opencode))" ;;
+  chat) cmd_chat ;;
+  ask) cmd_ask ;;
+  add) cmd_add ;;
+  serve) cmd_serve ;;
+  status) cmd_status ;;
+  stop) cmd_stop ;;
+  doctor) cmd_doctor ;;
+  verify) cmd_verify ;;
+  _server) cmd_server_internal ;;
+esac

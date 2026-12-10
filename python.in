@@ -1,0 +1,5 @@
+# Top-level Python packages of the document converter. scripts/lock-python.sh resolves
+# these into python.lock (every wheel pinned by sha256).
+markitdown[docx,pptx,xlsx,xls,outlook]==0.1.10
+pypdfium2==5.15.2
+pillow==13.0.0

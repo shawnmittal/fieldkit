@@ -1,0 +1,9 @@
+.tools/
+build/
+dist/
+models/cache/
+*.tar
+*.tar.zst
+*.gguf
+work/
+cache/

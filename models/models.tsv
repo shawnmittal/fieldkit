@@ -1,0 +1,10 @@
+# profile	role	source repo (Hugging Face)	pinned revision	file	sha256	bytes
+# role decides the name inside the bundle: llm -> models/model.gguf, mmproj -> models/mmproj.gguf
+# Profiles: gemma-4-26b is the deliverable; test is a small stand-in for fast test runs;
+# tiny is a 0.5 GB model of another family (no vision, weak answers) that only proves the
+# plumbing (server start, GPU offload, the round trip through OpenCode) where memory is short.
+gemma-4-26b	llm	google/gemma-4-26B-A4B-it-qat-q4_0-gguf	d1c082be9cf3c8a514acf63b8761f4b41935842e	gemma-4-26B_q4_0-it.gguf	3eca3b8f6d7baf218a7dd6bba5fb59a56ee25fe2d567b6f5f589b4f697eca51d	14439363584
+gemma-4-26b	mmproj	google/gemma-4-26B-A4B-it-qat-q4_0-gguf	d1c082be9cf3c8a514acf63b8761f4b41935842e	gemma-4-26B-it-mmproj.gguf	a359953a076b877db30c31dbbb4c6d93b4a6e017ee5db5784247e4d4c0dd4f3b	1194828160
+test	llm	google/gemma-4-E2B-it-qat-q4_0-gguf	675cff42a74c774d6cb76f76d8eacb49b48c9b93	gemma-4-E2B_q4_0-it.gguf	fa401b55b07ee70a54c6dae3903c783a6e65064312529ea57175cb5f8dec6634	3349516256
+test	mmproj	google/gemma-4-E2B-it-qat-q4_0-gguf	675cff42a74c774d6cb76f76d8eacb49b48c9b93	gemma-4-E2B-it-mmproj.gguf	021059cce659fe7f9170d5599761d7bbaf644b798dab9503aca30dc43e6beb14	986833664
+tiny	llm	Qwen/Qwen2.5-0.5B-Instruct-GGUF	9217f5db79a29953eb74d5343926648285ec7e67	qwen2.5-0.5b-instruct-q4_k_m.gguf	74a4da8c9fdbcd15bd1f6d01d621410d31c6fc00986f5eb687824e7b93d7a9db	491400032

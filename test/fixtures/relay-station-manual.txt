@@ -1,0 +1,6 @@
+Project Heron operations manual, revision 7.
+
+The Heron relay station is located at grid reference QX-4471. Its maintenance window is every
+second Thursday from 02:00 to 04:30 UTC. The duty officer for the station is Marisol Okonkwo-Barnes.
+The backup generator uses 38 litres of diesel per hour at full load and the tank holds 2,650 litres.
+The emergency shutdown code word is "cobalt lantern".

@@ -1,0 +1,47 @@
+Gemma Portable: third-party components
+======================================
+
+This folder redistributes the following software and model weights, unmodified. Each
+keeps its own licence; the texts are in this directory or at the path given.
+
+Model
+  @MODEL_NAME@, published by Google on Hugging Face (google/gemma-4-*-it-qat-q4_0-gguf).
+  Licence: Apache License 2.0  ->  gemma-Apache-2.0.txt
+  Model files: models/model.gguf, models/mmproj.gguf
+
+llama.cpp @LLAMA_BUILD@ (the model server), https://github.com/ggml-org/llama.cpp
+  Licence: MIT  ->  llama.cpp-LICENSE.txt
+  Files: runtime/*/llama-*, libllama*, libggml*, libmtmd*
+
+System libraries shipped beside llama.cpp so that it starts on any Linux
+  (GNU C Library, libstdc++, libgcc, libgomp, OpenSSL, zlib, zstd, curl and their dependencies),
+  taken unmodified from the official llama.cpp container images (Ubuntu packages).
+  Licences: LGPL 2.1 or later (glibc), GPL 3 with the GCC Runtime Library Exception
+  (libstdc++, libgcc, libgomp), Apache 2.0 (OpenSSL), and permissive licences for the rest.
+  ->  llama.cpp-runtime-cpu/, llama.cpp-runtime-cuda12/, llama.cpp-runtime-cuda13/
+  Source code for these is available from Ubuntu: https://packages.ubuntu.com
+  These are separate shared libraries; you may replace any of them with your own build by
+  replacing the file in runtime/<name>/.
+
+NVIDIA CUDA runtime libraries (libcudart, libcublas, libcublasLt and others in
+  runtime/cuda12 and runtime/cuda13), redistributed under the NVIDIA CUDA Toolkit End User
+  License Agreement, which permits distributing these runtime files with an application.
+  ->  llama.cpp-runtime-cuda12/, llama.cpp-runtime-cuda13/
+  The NVIDIA driver itself is NOT included; it comes from the host.
+
+OpenCode @OPENCODE_VERSION@ (the terminal interface), https://github.com/anomalyco/opencode
+  Licence: MIT  ->  opencode-LICENSE.txt
+  File: opencode/opencode
+
+ripgrep @RIPGREP_VERSION@, https://github.com/BurntSushi/ripgrep
+  Licence: MIT or Unlicense  ->  ripgrep/
+  File: bin/rg
+
+CPython @PYTHON_VERSION@ (python-build-standalone build), https://github.com/astral-sh/python-build-standalone
+  Licence: Python Software Foundation License  ->  python-LICENSE.txt
+  Files: python/
+
+Python packages used by the document converter (markitdown, pypdfium2 with PDFium,
+  Pillow, pandas, numpy, onnxruntime, python-docx, python-pptx, openpyxl and others).
+  Each package's licence is in its own metadata directory:
+  python/lib/python*/site-packages/<package>-<version>.dist-info/
