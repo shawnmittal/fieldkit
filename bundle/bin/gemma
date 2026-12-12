@@ -1,3 +1,0 @@
-#!/usr/bin/env bash
-# Lets the agent's shell (and yours, inside a session) call "gemma add ..." by name.
-exec bash "$(cd -P "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/gemma" "$@"

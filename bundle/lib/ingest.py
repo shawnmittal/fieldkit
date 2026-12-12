@@ -1,11 +1,11 @@
-"""gemma add: turn documents into plain Markdown under <workspace>/docs.
+"""fieldkit add: turn documents into plain Markdown under <workspace>/docs.
 
 The model works on files with search and read tools, so every document becomes a text file
 it can grep. PDFs keep their page numbers ("## Page N") so answers can cite them. Pages
 without a text layer (scans) and image files are transcribed by the model's vision, through
 the same local model server the chat uses.
 
-Run by the gemma launcher with the bundled Python; not meant to be started by hand.
+Run by the fieldkit launcher with the bundled Python; not meant to be started by hand.
 """
 
 import argparse
@@ -86,7 +86,7 @@ class Vision:
         if not self.connect():
             return None
         body = {
-            "model": "gemma",
+            "model": os.environ.get("FIELDKIT_MODEL", "model"),
             "messages": [{"role": "user", "content": [
                 {"type": "image_url", "image_url": {"url": "data:image/png;base64," + base64.b64encode(png).decode()}},
                 {"type": "text", "text": prompt},
@@ -232,7 +232,7 @@ def sha256(path):
     return digest.hexdigest()
 
 
-HEADER = re.compile(r"^<!-- gemma-add (.*) -->$")
+HEADER = re.compile(r"^<!-- (?:fieldkit|gemma)-add (.*) -->$")   # "gemma": what this folder was called before
 
 
 def read_header(path):
@@ -297,9 +297,9 @@ def add_one(source, rel, docs, vision, force):
         pages = f" ({facts['pages']} pages)" if facts.get("pages", 0) > 1 else ""
         how = ' Page numbers of the original are marked "## Page N".' if "pages" in facts else ""
         header = (
-            f'<!-- gemma-add source="{name}" sha256="{digest}" format="{FORMAT}" '
+            f'<!-- fieldkit-add source="{name}" sha256="{digest}" format="{FORMAT}" '
             f'added="{datetime.date.today().isoformat()}"{facts_text} -->\n'
-            f"# {name}\n\nText of the document {name}{pages}, converted by gemma add.{how}\n\n"
+            f"# {name}\n\nText of the document {name}{pages}, converted by fieldkit add.{how}\n\n"
         )
         os.makedirs(os.path.dirname(target), exist_ok=True)
         with open(target + ".part", "w", encoding="utf-8") as handle:
@@ -319,7 +319,7 @@ def add_one(source, rel, docs, vision, force):
     # Everything else is kept as it is, if it is text.
     text = read_text(source)
     if text is None:
-        return "skipped", "not a format gemma add can read (PDF, Word, PowerPoint, Excel, HTML, EPUB, images, text)"
+        return "skipped", "not a format fieldkit add can read (PDF, Word, PowerPoint, Excel, HTML, EPUB, images, text)"
     if os.path.abspath(source) == os.path.abspath(target):
         return "current", "already in docs/"
     os.makedirs(os.path.dirname(target), exist_ok=True)
@@ -353,7 +353,7 @@ def write_index(docs):
                 continue  # an original that sits next to its converted text
             text = read_text(path)
             if text is None:
-                rows.append((rel, "", "", "not text: run `gemma add` on it to make it readable"))
+                rows.append((rel, "", "", "not text: run `fieldkit add` on it to make it readable"))
                 continue
             header = read_header(path) or {}
             body = text.split("\n\n", 2)[-1] if header else text
@@ -374,7 +374,7 @@ def write_index(docs):
 
 
 def main():
-    parser = argparse.ArgumentParser(prog="gemma add", add_help=False)
+    parser = argparse.ArgumentParser(prog="fieldkit add", add_help=False)
     parser.add_argument("--workspace", required=True)
     parser.add_argument("--launcher", required=True)
     parser.add_argument("--no-vision", action="store_true")
@@ -408,7 +408,7 @@ def main():
     say(f"{counts['added']} added, {counts['current']} unchanged, {counts['skipped']} skipped, {counts['failed']} failed. "
         f"{total} documents in {docs} (list: docs/INDEX.md).")
     if counts["added"] or counts["current"]:
-        say("Ask about them with:  gemma    or    gemma ask \"...\"")
+        say("Ask about them with:  fieldkit    or    fieldkit ask \"...\"")
     return 1 if counts["failed"] else 0
 
 

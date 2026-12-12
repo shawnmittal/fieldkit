@@ -1,6 +1,6 @@
 """Regenerate the binary test fixtures. Run with the bundle's Python:
 
-    dist/gemma-portable-test/python/bin/python3 -I test/make-fixtures.py test/fixtures
+    dist/fieldkit-test/python/bin/python3 -I test/make-fixtures.py test/fixtures
 
 The facts in them are invented and appear nowhere else, so a right answer can only come
 from the document.

@@ -1,0 +1,3 @@
+#!/usr/bin/env bash
+# Lets the agent's shell (and yours, inside a session) call "fieldkit add ..." by name.
+exec bash "$(cd -P "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/fieldkit" "$@"

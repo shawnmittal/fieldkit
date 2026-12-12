@@ -1,0 +1,1451 @@
+#!/usr/bin/env bash
+# Fieldkit: offline language models (Gemma 4, Inkling 2 Mini) with a terminal agent,
+# in one folder, for x86_64 Linux and for Macs with Apple silicon.
+#
+# Runs in place. Nothing is installed, no root is needed, and nothing is written outside
+# this folder (see README.txt for the two documented exceptions). Start it with:
+#
+#     ./fieldkit         (or: bash fieldkit)
+#
+# This file must stay within what bash 3.2 understands: that is the bash a Mac comes with.
+#
+# Layout
+#   runtime/{cpu,cuda12,cuda13}/  llama.cpp for Linux, with its own C library and loader
+#   runtime/metal/                llama.cpp for macOS (Apple silicon, Metal)
+#   macos/                        the other programs once more, for macOS: opencode, bin/rg, python/
+#   models/<id>/                  one directory per model: model.gguf, mmproj.gguf (vision),
+#                                 model.conf (name and settings)
+#   opencode/, bin/, python/, lib/  the terminal agent, ripgrep, the document converter (Linux)
+#   knowledge/                    knowledge bases (*.db) the model looks facts up in, and the
+#                                 embedding model that searches them (embed.gguf)
+#   state/                        created on first run: sessions, logs, temporary files
+set -u
+
+if [ -z "${BASH_VERSION:-}" ]; then echo "fieldkit: run this with bash: bash fieldkit" >&2; exit 1; fi
+
+note() { printf '%s\n' "$*" >&2; }
+die()  { [ "${GPU_LIBS_MINE:-}" = 1 ] && drop_gpu_libs; printf 'fieldkit: %s\n' "$*" >&2; exit 1; }
+
+self=${BASH_SOURCE[0]}
+while [ -L "$self" ]; do
+  target=$(readlink "$self")
+  case $target in /*) self=$target ;; *) self=$(dirname "$self")/$target ;; esac
+done
+BUNDLE=$(cd -P "$(dirname "$self")" && pwd) || die "cannot find my own folder"
+
+# The machine: x86_64 Linux, or a Mac with Apple silicon. Each has its own programs in here.
+OS=
+case $(uname -s) in
+  Linux)  [ "$(uname -m)" = x86_64 ] && OS=linux ;;
+  Darwin) if [ "$(uname -m)" = arm64 ] || [ "$(sysctl -n hw.optional.arm64 2>/dev/null)" = 1 ]; then OS=macos; fi ;;
+esac
+[ -n "$OS" ] || die "this folder runs on x86_64 Linux and on Macs with Apple silicon; this machine is $(uname -s) on $(uname -m)"
+
+MODEL_ID= MODEL= MMPROJ= MODEL_NAME= MODEL_WANT=
+if [ $OS = macos ]; then
+  OPENCODE=$BUNDLE/macos/opencode
+  PYTHON=$BUNDLE/macos/python/bin/python3
+  RG=$BUNDLE/macos/bin/rg
+  SERVER_BIN=$BUNDLE/runtime/metal/llama-server
+else
+  OPENCODE=$BUNDLE/opencode/opencode
+  PYTHON=$BUNDLE/python/bin/python3
+  RG=$BUNDLE/bin/rg
+  SERVER_BIN=$BUNDLE/runtime/cpu/llama-server
+fi
+EMBED_MODEL=$BUNDLE/knowledge/embed.gguf
+
+# Small differences between GNU and BSD tools, in one place.
+fsize() {  # size of a file in bytes (0 when it is not there)
+  if [ $OS = macos ]; then stat -f %z "$1" 2>/dev/null || echo 0; else stat -c %s "$1" 2>/dev/null || echo 0; fi
+}
+lower() { printf '%s' "$1" | tr '[:upper:]' '[:lower:]'; }
+ncpu() {  # CPU threads; "?" when unknown
+  local n
+  if [ $OS = macos ]; then n=$(sysctl -n hw.ncpu 2>/dev/null); else n=$(nproc 2>/dev/null); fi
+  echo "${n:-?}"
+}
+
+# ----------------------------------------------------------------------------- settings
+
+info() {  # value of a key in VERSION
+  local k v
+  [ -r "$BUNDLE/VERSION" ] || return 0
+  while IFS='=' read -r k v; do [ "$k" = "$1" ] && { printf '%s' "$v"; return 0; }; done < "$BUNDLE/VERSION"
+}
+
+# ----------------------------------------------------------------------------- models
+
+# A model is a directory models/<id>/ holding model.gguf, optionally mmproj.gguf (vision), and
+# model.conf with its name and settings. Ids are lower-case letters, digits, dots and dashes.
+default_model() {  # the model used when none is named: chosen with "fieldkit use", else the folder's own
+  local f=${FIELDKIT_STATE:-$BUNDLE/state}/model id=
+  [ -r "$f" ] && IFS= read -r id < "$f"
+  case $id in ''|*[!a-z0-9.-]*) id= ;; esac
+  if [ -n "$id" ] && [ -f "$BUNDLE/models/$id/model.gguf" ]; then echo "$id"; else info default_model; fi
+}
+
+model_ids() {  # the ids of the models in this folder, the default one first
+  local d id def
+  def=$(default_model)
+  [ -n "$def" ] && [ -f "$BUNDLE/models/$def/model.gguf" ] && echo "$def"
+  for d in "$BUNDLE"/models/*/; do
+    id=${d%/}; id=${id##*/}
+    if [ -f "$d/model.gguf" ] && [ "$id" != "$def" ]; then echo "$id"; fi
+  done
+  return 0
+}
+
+model_conf() {  # model_conf ID KEY: the value of a key in that model's model.conf
+  local k v
+  [ -r "$BUNDLE/models/$1/model.conf" ] || return 0
+  while IFS='=' read -r k v; do [ "$k" = "$2" ] && { printf '%s' "$v"; return 0; }; done < "$BUNDLE/models/$1/model.conf"
+  return 0
+}
+
+model_name() { local name; name=$(model_conf "$1" name); printf '%s' "${name:-$1}"; }
+
+model_line() {  # model_line ID [NOTE]: one line of the list of models
+  local size
+  size=$(fsize "$BUNDLE/models/$1/model.gguf")
+  size=$(( size / 107374182 ))   # tenths of a GiB
+  printf '  %-16s %s, %s.%s GiB%s%s\n' "$1" "$(model_name "$1")" "$((size / 10))" "$((size % 10))" \
+    "$( [ -f "$BUNDLE/models/$1/mmproj.gguf" ] && echo ', reads images')" "${2:-}"
+}
+
+models_table() {
+  local id first=1
+  for id in $(model_ids); do
+    model_line "$id" "$( [ $first = 1 ] && echo '   (default)')"
+    first=0
+  done
+}
+
+# Sets MODEL_ID, MODEL, MMPROJ and MODEL_NAME from -m / FIELDKIT_MODEL, or the default model.
+# A name may be the id or any part of the id or of the model's name ("inkling", "26b").
+pick_model() {
+  local want=${MODEL_WANT:-${FIELDKIT_MODEL:-}} ids id name hit= n=0 w
+  ids=$(model_ids)
+  [ -n "$ids" ] || die "this folder is incomplete (no model in $BUNDLE/models); copy it again"
+  if [ -z "$want" ]; then
+    hit=${ids%%$'\n'*}
+  else
+    w=$(lower "$want")
+    for id in $ids; do [ "$id" = "$w" ] && hit=$id; done
+    if [ -z "$hit" ]; then
+      for id in $ids; do
+        name=$(model_name "$id")
+        case "$id $(lower "$name")" in *"$w"*) hit=$id; n=$((n + 1)) ;; esac
+      done
+      [ $n -le 1 ] || die "\"$want\" matches more than one model. The models in this folder:"$'\n'"$(models_table)"
+    fi
+    [ -n "$hit" ] || die "there is no model called \"$want\". The models in this folder:"$'\n'"$(models_table)"
+  fi
+  MODEL_ID=$hit
+  MODEL=$BUNDLE/models/$hit/model.gguf
+  MMPROJ=$BUNDLE/models/$hit/mmproj.gguf
+  MODEL_NAME=$(model_name "$hit")
+  GPU_LIBS_TAG=$MODEL_ID
+}
+
+usage() {
+  cat <<EOF
+Fieldkit $(info version): language models that run offline, in your terminal.
+
+Models in this folder (choose with -m NAME; part of a name is enough):
+$(models_table)
+
+  fieldkit                    chat in the current directory
+  fieldkit ask "question"     answer one question and exit (reads stdin if no question is given)
+  fieldkit add FILE...        make documents readable for the model: PDF, Word, PowerPoint, Excel,
+                              HTML, images and scans are converted to text under ./docs
+  fieldkit search "question"  look the question up in the knowledge base and print the passages found
+                              (the model does the same by itself while it answers)
+  fieldkit kb                 list the knowledge bases in this folder
+  fieldkit kb build NAME FILE...
+                              make or extend a knowledge base from text (.jsonl, .md, .txt, directories)
+  fieldkit serve              run only the model server (OpenAI-compatible API), in the foreground
+  fieldkit models             list the models in this folder and how each fits this machine
+  fieldkit use NAME           make a model the one this folder starts with
+  fieldkit status             show which model servers are running
+  fieldkit stop               stop the model servers
+  fieldkit doctor             check this machine: accelerator, driver, memory
+  fieldkit verify             check every file in this folder against its checksum (after copying)
+  fieldkit version
+
+Options
+  -m, --model NAME         use this model instead of the default one
+  -w, --workspace DIR      work in DIR instead of the current directory
+  -c, --continue           chat: continue the last conversation
+  -f, --file FILE          ask: attach a file (text or image) to the question
+      --json               ask: print raw events as JSON lines
+      --yes                ask: allow the model to run shell commands without asking
+      --cpu | --gpu        force CPU or GPU (default: the GPU when there is one that can be used)
+      --no-ocr             add: do not use the model to read scanned pages and images
+      --force              add: convert again even if the document was added before
+      --host H --port P    serve: listen address (default 127.0.0.1:8080)
+  -n N                     search: how many passages to print (default 5)
+      --kb NAME            search: look in this knowledge base only
+      --source FILE        kb build: JSON file naming the title, source and licence of the text
+      --coarse             kb build: a ninth of the size per passage, rougher order of results
+
+Environment
+  FIELDKIT_MODEL      model to use, like -m                     (default: the first one listed above)
+  FIELDKIT_ACCEL      auto | cpu | gpu | cuda12 | cuda13 (Linux) | metal (Mac)   (default auto)
+  FIELDKIT_GPU        GPU index to use, or "all"                (default: the one with most free memory)
+  FIELDKIT_CTX        context window in tokens per conversation (default: up to 131072 on a GPU, as
+                      much as its free memory allows; 32768 on CPU)
+  FIELDKIT_THINK      on | off, model reasoning before answers  (default on for GPU, off for CPU).
+                      Inkling also takes an effort level: minimal | low | medium | high | xhigh | max
+  FIELDKIT_THREADS    CPU threads                               (default: all physical cores)
+  FIELDKIT_VISION     on | off, load the vision projector       (default on)
+  FIELDKIT_STATE      where sessions, logs and temp files go    (default: state/ in this folder)
+  FIELDKIT_KNOWLEDGE  on | off, let the model search the knowledge base  (default on when there is one)
+  FIELDKIT_SERVER_URL, FIELDKIT_API_KEY
+                      use a model server that is already running (for example "fieldkit serve" on
+                      another machine) instead of starting one
+
+For "fieldkit" and "fieldkit serve", everything after "--" is passed unchanged to OpenCode or to
+llama-server.
+EOF
+}
+
+CMD=chat CMD_GIVEN=0
+case ${1:-} in
+  chat|ask|add|search|kb|serve|models|use|status|stop|doctor|verify|version|help|_server|_embed) CMD=$1 CMD_GIVEN=1; shift ;;
+  -h|--help) CMD=help CMD_GIVEN=1; shift ;;
+  -v|--version) CMD=version CMD_GIVEN=1; shift ;;
+esac
+
+WORKSPACE=
+ACCEL=${FIELDKIT_ACCEL:-auto}
+CONTINUE=0 JSON=0 YES=0 OCR=1 FORCE=0
+HITS= KB_ONLY= KB_SOURCE= KB_LIMIT= KB_COARSE=0
+SERVE_HOST=${FIELDKIT_HOST:-127.0.0.1} SERVE_PORT=${FIELDKIT_PORT:-8080}
+FILES=() ARGS=() PASS=()
+while [ $# -gt 0 ]; do
+  case $1 in
+    -m|--model) [ $# -ge 2 ] || die "$1 needs a model name (see: fieldkit models)"; MODEL_WANT=$2; shift 2 ;;
+    --model=*) MODEL_WANT=${1#*=}; shift ;;
+    -w|--workspace) [ $# -ge 2 ] || die "$1 needs a directory"; WORKSPACE=$2; shift 2 ;;
+    --workspace=*) WORKSPACE=${1#*=}; shift ;;
+    -c|--continue) CONTINUE=1; shift ;;
+    -f|--file) [ $# -ge 2 ] || die "$1 needs a file"; FILES+=("$2"); shift 2 ;;
+    --json) JSON=1; shift ;;
+    --yes) YES=1; shift ;;
+    --cpu) ACCEL=cpu; shift ;;
+    --gpu) ACCEL=gpu; shift ;;
+    --no-ocr) OCR=0; shift ;;
+    --force) FORCE=1; shift ;;
+    --host) [ $# -ge 2 ] || die "--host needs an address"; SERVE_HOST=$2; shift 2 ;;
+    --port) [ $# -ge 2 ] || die "--port needs a number"; SERVE_PORT=$2; shift 2 ;;
+    -n) [ $# -ge 2 ] || die "-n needs a number"; HITS=$2; shift 2 ;;
+    --kb) [ $# -ge 2 ] || die "--kb needs the name of a knowledge base (see: fieldkit kb)"; KB_ONLY=$2; shift 2 ;;
+    --source) [ $# -ge 2 ] || die "--source needs a file"; KB_SOURCE=$2; shift 2 ;;
+    --limit) [ $# -ge 2 ] || die "--limit needs a number"; KB_LIMIT=$2; shift 2 ;;
+    --coarse) KB_COARSE=1; shift ;;
+    -h|--help) CMD=help; shift ;;
+    --) shift; case $CMD in ask|add|search|kb|use) ARGS+=("$@") ;; *) PASS=("$@") ;; esac; break ;;
+    -*) die "unknown option: $1 (try: fieldkit help; put -- before text that starts with a dash)" ;;
+    chat|ask|add|search|kb|serve|models|use|status|stop|doctor|verify|version|help)
+      # The command may also come after options: fieldkit -m inkling ask "..."
+      if [ $CMD_GIVEN = 0 ] && [ ${#ARGS[@]} -eq 0 ]; then CMD=$1 CMD_GIVEN=1; else ARGS+=("$1"); fi
+      shift ;;
+    *) ARGS+=("$1"); shift ;;
+  esac
+done
+
+case $ACCEL in auto|cpu|gpu|cuda12|cuda13|metal) ;; *) die "FIELDKIT_ACCEL must be auto, cpu, gpu, cuda12, cuda13 or metal" ;; esac
+case $HITS$KB_LIMIT in *[!0-9]*) die "-n and --limit take a number" ;; esac
+
+# ----------------------------------------------------------------------------- preflight
+
+# Can a program of this folder be started at all? (The smallest one that is quick to run.)
+run_loader() {
+  if [ $OS = macos ]; then "$RG" --version >/dev/null 2>&1
+  else "$BUNDLE/runtime/cpu/ld-linux-x86-64.so.2" --version >/dev/null 2>&1; fi
+}
+
+check_exec() {
+  if [ $OS = macos ] && [ ! -f "$SERVER_BIN" ] && [ -d "$BUNDLE/runtime/cpu" ]; then
+    die "this copy of the folder was built without the programs for macOS; it runs on x86_64 Linux only"
+  fi
+  [ -f "$SERVER_BIN" ] && [ -f "$MODEL" ] || die "this folder is incomplete (runtime or model missing); copy it again"
+  run_loader && [ -x "$OPENCODE" ] && return 0
+  # Execute bits get lost when a folder is copied through a zip file or some file managers.
+  if [ $OS = macos ]; then chmod u+x "$SERVER_BIN" "$OPENCODE" "$RG" "$PYTHON" 2>/dev/null
+  else chmod u+x "$BUNDLE"/runtime/*/ld-linux-x86-64.so.2 "$BUNDLE"/runtime/*/llama-server \
+                 "$OPENCODE" "$RG" "$PYTHON" 2>/dev/null; fi
+  run_loader && [ -x "$OPENCODE" ] && return 0
+  if [ $OS = macos ]; then
+    cat >&2 <<EOF
+fieldkit: programs in this folder cannot be executed from here.
+
+macOS blocks programs it has put in quarantine. That happens when the folder arrived through
+a browser download, AirDrop or a zip archive (not when it was copied from a drive in the
+Terminal or the Finder). To lift the quarantine from this folder:
+
+    xattr -dr com.apple.quarantine "$BUNDLE"
+
+If macOS asks whether Terminal may access files on a removable volume, allow it.
+EOF
+    exit 126
+  fi
+  cat >&2 <<EOF
+fieldkit: programs in this folder cannot be executed from here.
+
+The filesystem holding $BUNDLE
+is mounted without execute permission (noexec), or a security policy on this machine
+blocks programs it does not know. Copy the whole folder to a directory where you may run
+programs and start it there, for example:
+
+    cp -r "$BUNDLE" ~/fieldkit && ~/fieldkit/fieldkit
+
+or ask an administrator to mount the drive with the "exec" option.
+EOF
+  exit 126
+}
+
+# Can programs be started from directory $1? (false on filesystems mounted noexec)
+can_exec_in() {
+  local t=$1/.exec-test-$$ rc
+  printf '#!/bin/sh\nexit 0\n' > "$t" 2>/dev/null || return 1
+  chmod u+x "$t" 2>/dev/null
+  "$t" 2>/dev/null; rc=$?
+  rm -f "$t"
+  return $rc
+}
+
+# A private per-user directory outside the folder, on the first filesystem that allows
+# execution. Only used when the folder itself cannot be written to.
+scratch_dir() {
+  local base dir
+  local mac=; [ $OS = macos ] && mac=${TMPDIR:-}     # a Mac's per-user temporary directory
+  for base in "${XDG_RUNTIME_DIR:-}" "$mac" /tmp /var/tmp /dev/shm; do
+    [ -n "$base" ] && [ -d "$base" ] && [ -w "$base" ] || continue
+    dir=$base/fieldkit-$(id -u)
+    mkdir -p "$dir" 2>/dev/null && [ -O "$dir" ] && chmod 700 "$dir" 2>/dev/null && can_exec_in "$dir" && { echo "$dir"; return 0; }
+  done
+  return 1
+}
+
+# State: inside the folder when it is writable, otherwise a per-user temporary directory.
+STATE_EPHEMERAL=0
+pick_state() {
+  if [ -n "${FIELDKIT_STATE:-}" ]; then
+    STATE=$FIELDKIT_STATE
+  elif mkdir -p "$BUNDLE/state" 2>/dev/null && [ -w "$BUNDLE/state" ]; then
+    STATE=$BUNDLE/state
+  else
+    STATE=$(scratch_dir) || die "this folder is read-only and no temporary directory allows running programs.
+Set FIELDKIT_STATE to a directory you can write to, on a filesystem that is not mounted noexec."
+    STATE_EPHEMERAL=1
+  fi
+  mkdir -p "$STATE" 2>/dev/null || die "cannot create the state directory $STATE (set FIELDKIT_STATE to a writable directory)"
+  STATE=$(cd -P "$STATE" && pwd)
+  RUN=$STATE/run
+  mkdir -p "$RUN/sessions" "$STATE/logs" "$STATE/tmp" "$STATE/config/opencode" "$STATE/data" "$STATE/cache" "$STATE/xdg-state" \
+    || die "cannot write to $STATE"
+  chmod 700 "$STATE" 2>/dev/null
+  # One server per model: sessions that use the same model share it.
+  SERVER_FILE=$RUN/server-$MODEL_ID
+  SERVER_LOG=$STATE/logs/server-$MODEL_ID.log
+}
+
+pick_workspace() {
+  if [ -z "$WORKSPACE" ]; then
+    WORKSPACE=$PWD
+    # Started from inside the bundle (double-click, or cd to the USB drive): keep the user's
+    # files apart from the program files.
+    case $WORKSPACE/ in "$BUNDLE"/*)
+      WORKSPACE=$BUNDLE/workspace
+      [ -d "$WORKSPACE" ] || mkdir -p "$WORKSPACE" 2>/dev/null || die "cannot create $WORKSPACE; use -w DIR to choose a working directory"
+    esac
+  fi
+  [ -d "$WORKSPACE" ] || die "no such directory: $WORKSPACE"
+  WORKSPACE=$(cd -P "$WORKSPACE" && pwd)
+}
+
+# ----------------------------------------------------------------------------- small tools
+
+# http_get HOST PORT PATH [KEY]: prints the body, succeeds only on status 200. Pure bash, so
+# the bundle does not depend on curl or wget being present.
+http_get() {
+  (
+    exec 2>/dev/null
+    exec 9<>"/dev/tcp/$1/$2" || exit 1
+    printf 'GET %s HTTP/1.0\r\nHost: %s\r\n' "$3" "$1" >&9
+    [ -n "${4:-}" ] && printf 'Authorization: Bearer %s\r\n' "$4" >&9
+    printf '\r\n' >&9
+    IFS= read -r -t 20 status <&9 || exit 1
+    while IFS= read -r -t 20 line <&9; do [ "$line" = $'\r' ] || [ -z "$line" ] && break; done
+    case $status in *" 200"*) cat <&9; exit 0 ;; *) exit 1 ;; esac
+  )
+}
+
+port_free() { ! (exec 2>/dev/null; exec 9<>"/dev/tcp/127.0.0.1/$1") ; }
+
+random_hex() { od -An -N"$1" -tx1 /dev/urandom 2>/dev/null | tr -d ' \n'; }
+
+lock() {
+  local tries=0 holder
+  until mkdir "$RUN/lock" 2>/dev/null; do
+    holder=$(cat "$RUN/lock/pid" 2>/dev/null)
+    if [ -n "$holder" ] && ! kill -0 "$holder" 2>/dev/null; then rm -rf "$RUN/lock"; continue; fi
+    tries=$((tries + 1))
+    [ $tries -gt 300 ] && { rm -rf "$RUN/lock"; continue; }
+    sleep 0.2
+  done
+  echo $$ > "$RUN/lock/pid"
+}
+unlock() { rm -rf "$RUN/lock"; }
+
+server_get() {  # value of a key in the server file
+  local k v
+  [ -r "$SERVER_FILE" ] || return 1
+  while IFS='=' read -r k v; do [ "$k" = "$1" ] && { printf '%s' "$v"; return 0; }; done < "$SERVER_FILE"
+  return 1
+}
+
+server_alive() {
+  local pid cmdline
+  pid=$(server_get pid) || return 1
+  [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null || return 1
+  # Guard against a recycled pid after a reboot or crash.
+  if [ -r "/proc/$pid/cmdline" ]; then cmdline=$(tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null)
+  else cmdline=$(ps -o command= -p "$pid" 2>/dev/null); fi
+  case $cmdline in *llama-server*) return 0 ;; esac
+  return 1
+}
+
+mem_gb() {  # MemTotal or MemAvailable, in GiB
+  local k v _
+  if [ $OS = macos ]; then
+    if [ "$1" = MemTotal ]; then v=$(sysctl -n hw.memsize 2>/dev/null); echo $(( ${v:-0} / 1073741824 ))
+    else  # what a new program can have without pushing others into swap
+      vm_stat 2>/dev/null | awk '/page size of/ { ps = $8 }
+        /^Pages (free|inactive|speculative|purgeable)/ { v = $NF; gsub(/[^0-9]/, "", v); n += v }
+        END { printf "%d\n", n * ps / 1073741824 }'
+    fi
+    return
+  fi
+  while read -r k v _; do [ "$k" = "$1:" ] && { echo $((v / 1048576)); return; }; done < /proc/meminfo
+  echo 0
+}
+
+file_gb10() {  # file size in tenths of a GiB
+  local s; s=$(fsize "$1"); echo $((s / 107374182))
+}
+
+# ----------------------------------------------------------------------------- accelerator
+
+nvidia_driver() {
+  local line
+  [ -r /proc/driver/nvidia/version ] || return 1
+  while IFS= read -r line; do
+    case $line in NVRM*) if [[ $line =~ ([0-9]{3,})\.[0-9]+(\.[0-9]+)? ]]; then echo "${BASH_REMATCH[0]}"; return 0; fi ;; esac
+  done < /proc/driver/nvidia/version
+  return 1
+}
+
+# The NVIDIA user-space driver library must come from the host: it has to match the kernel module.
+nvidia_libdir() {
+  local d p old_ifs
+  if [ -n "${FIELDKIT_NVIDIA_LIBDIR:-}" ]; then echo "$FIELDKIT_NVIDIA_LIBDIR"; return 0; fi
+  old_ifs=$IFS; IFS=:
+  for d in ${LD_LIBRARY_PATH:-}; do [ -e "$d/libcuda.so.1" ] && { IFS=$old_ifs; echo "$d"; return 0; }; done
+  IFS=$old_ifs
+  for d in /usr/lib64 /usr/lib/x86_64-linux-gnu /lib64 /lib/x86_64-linux-gnu /usr/lib \
+           /usr/lib64/nvidia /usr/lib/nvidia /usr/lib/x86_64-linux-gnu/nvidia/current \
+           /usr/local/nvidia/lib64 /usr/local/nvidia/lib /usr/lib/wsl/lib /opt/nvidia/lib64 \
+           /run/opengl-driver/lib; do
+    [ -e "$d/libcuda.so.1" ] && { echo "$d"; return 0; }
+  done
+  for p in /sbin/ldconfig /usr/sbin/ldconfig; do
+    [ -x "$p" ] || continue
+    d=$("$p" -p 2>/dev/null | while IFS= read -r line; do
+          case $line in (*libcuda.so.1*x86-64*"=> "*) echo "${line##*=> }"; break ;; esac     # "(": bash 3.2 needs it inside $( )
+        done)
+    [ -n "$d" ] && { dirname "$d"; return 0; }
+  done
+  return 1
+}
+
+# A directory holding links to just the NVIDIA libraries, so that nothing else from the host's
+# library directory can be picked up by the bundled runtime. Falls back to the host directory.
+# One such directory per model server (and per doctor or serve run), so that none of them
+# removes the links another is using. GPU_LIBS_MINE=1 while this process still has to remove it.
+GPU_LIBS= GPU_LIBS_MINE= GPU_LIBS_TAG=x
+make_gpu_libs() {
+  local src=$1 dir f n=0
+  for dir in "$RUN/gpu-libs-$GPU_LIBS_TAG" "${XDG_RUNTIME_DIR:-/tmp}/fieldkit-gpu-libs-$(id -u)-$GPU_LIBS_TAG"; do
+    rm -rf "$dir" 2>/dev/null
+    mkdir -p "$dir" 2>/dev/null || continue
+    n=0
+    for f in "$src"/libcuda.so* "$src"/libnvidia*.so* "$src"/libnvcuvid.so*; do
+      [ -e "$f" ] || continue
+      ln -s "$f" "$dir/${f##*/}" 2>/dev/null || { n=0; break; }
+      n=$((n + 1))
+    done
+    [ $n -gt 0 ] && { GPU_LIBS=$dir GPU_LIBS_MINE=1; return 0; }
+    rm -rf "$dir" 2>/dev/null
+  done
+  GPU_LIBS=$src
+}
+
+drop_gpu_libs() {
+  case $GPU_LIBS in */fieldkit-gpu-libs-*|"$RUN"/gpu-libs-*) rm -rf "$GPU_LIBS" 2>/dev/null ;; esac
+  GPU_LIBS= GPU_LIBS_MINE=
+}
+
+runtime_cmd() {  # runtime_cmd RUNTIME: fills RT_CMD with the invocation of llama-server
+  local rt=$BUNDLE/runtime/$1 path
+  if [ $OS = macos ]; then RT_CMD=("$SERVER_BIN"); return 0; fi   # one build there: Metal, or the CPU without it
+  path=$rt
+  [ "$1" != cpu ] && [ -n "$GPU_LIBS" ] && path=$rt:$GPU_LIBS
+  RT_CMD=("$rt/ld-linux-x86-64.so.2" --inhibit-cache --library-path "$path" --argv0 llama-server "$rt/llama-server")
+}
+
+# list_gpus RUNTIME: prints "name total_mib free_mib description" per device the runtime can use
+list_gpus() {
+  local line re='^[[:space:]]*((CUDA|MTL|Metal)[0-9]*):[[:space:]]*(.*)[[:space:]]\(([0-9]+)[[:space:]]MiB,[[:space:]]*([0-9]+)[[:space:]]MiB[[:space:]]free\)'
+  runtime_cmd "$1"
+  env -u LD_PRELOAD -u LD_LIBRARY_PATH OPENSSL_CONF=/dev/null "${RT_CMD[@]}" --list-devices 2>/dev/null | while IFS= read -r line; do
+    if [[ $line =~ $re ]]; then
+      echo "${BASH_REMATCH[1]} ${BASH_REMATCH[4]} ${BASH_REMATCH[5]} ${BASH_REMATCH[3]}"
+    fi
+  done
+}
+
+# probe_accel: what this machine offers. Sets RUNTIME (cpu | cuda12 | cuda13 | metal), DEVICE
+# (CUDAn; empty for all GPUs, for a Mac's one GPU and for the CPU) and GPU_FREE (the memory
+# free on that device in MiB; empty when several GPUs are used). WHY_CPU says why it is the
+# CPU when a GPU was hoped for.
+RUNTIME=cpu DEVICE= DEVICE_DESC= DRIVER= WHY_CPU= GPU_FREE=
+probe_accel() {
+  local want=$ACCEL libdir major candidates rt gpus best_free=-1 name total free desc
+  RUNTIME=cpu DEVICE= DEVICE_DESC= GPU_FREE=
+  [ "$want" = cpu ] && { WHY_CPU="CPU was requested"; return 0; }
+
+  if [ $OS = macos ]; then
+    case $want in cuda12|cuda13) die "FIELDKIT_ACCEL=$want: a Mac has no CUDA (use auto, gpu, metal or cpu)" ;; esac
+    gpus=$(list_gpus metal)
+    if [ -z "$gpus" ]; then
+      WHY_CPU="no Metal GPU was found (a virtual machine has none)"
+      [ "$want" = auto ] && { note "fieldkit: $WHY_CPU; using the CPU."; return 0; }
+      die "GPU requested but $WHY_CPU"
+    fi
+    read -r name total free desc <<< "$gpus"
+    RUNTIME=metal GPU_FREE=$free DEVICE_DESC="$desc, $((free / 1024)) of $((total / 1024)) GiB free"
+    return 0
+  fi
+  [ "$want" = metal ] && die "FIELDKIT_ACCEL=metal is for Macs (use auto, gpu, cuda12, cuda13 or cpu)"
+
+  DRIVER=$(nvidia_driver) || {
+    WHY_CPU="no NVIDIA driver is loaded on this machine"
+    [ "$want" = auto ] && return 0
+    die "GPU requested but $WHY_CPU"
+  }
+  libdir=$(nvidia_libdir) || {
+    WHY_CPU="NVIDIA driver $DRIVER is loaded but libcuda.so.1 was not found (set FIELDKIT_NVIDIA_LIBDIR)"
+    [ "$want" = auto ] && { note "fieldkit: $WHY_CPU; using the CPU."; return 0; }
+    die "$WHY_CPU"
+  }
+  make_gpu_libs "$libdir"
+
+  major=${DRIVER%%.*}
+  case $want in
+    cuda12|cuda13) candidates=$want ;;
+    *) if [ "$major" -ge 580 ]; then candidates="cuda13 cuda12"
+       elif [ "$major" -ge 570 ]; then candidates="cuda12"
+       else
+         WHY_CPU="NVIDIA driver $DRIVER is too old (570 or newer is needed)"
+         drop_gpu_libs
+         [ "$want" = auto ] && { note "fieldkit: $WHY_CPU; using the CPU."; return 0; }
+         die "$WHY_CPU"
+       fi ;;
+  esac
+
+  for rt in $candidates; do
+    [ -d "$BUNDLE/runtime/$rt" ] || continue
+    gpus=$(list_gpus "$rt")
+    [ -n "$gpus" ] || continue
+    RUNTIME=$rt
+    if [ "${FIELDKIT_GPU:-}" = all ]; then
+      DEVICE= DEVICE_DESC="all GPUs"
+    elif [ -n "${FIELDKIT_GPU:-}" ]; then
+      DEVICE=CUDA$FIELDKIT_GPU
+      while read -r name total free desc; do [ "$name" = "$DEVICE" ] && best_free=$free DEVICE_DESC="$desc, $((free / 1024)) of $((total / 1024)) GiB free"; done <<< "$gpus"
+      [ -n "$DEVICE_DESC" ] || die "FIELDKIT_GPU=$FIELDKIT_GPU: no such GPU. Available:"$'\n'"$gpus"
+    else
+      while read -r name total free desc; do
+        if [ "$free" -gt "$best_free" ]; then best_free=$free DEVICE=$name DEVICE_DESC="$desc, $((free / 1024)) of $((total / 1024)) GiB free"; fi
+      done <<< "$gpus"
+    fi
+    [ -n "$DEVICE" ] && GPU_FREE=$best_free
+    return 0
+  done
+
+  WHY_CPU="NVIDIA driver $DRIVER is loaded but no usable GPU was found"
+  drop_gpu_libs
+  [ "$want" = auto ] && { note "fieldkit: $WHY_CPU; using the CPU."; return 0; }
+  die "$WHY_CPU"
+}
+
+# pick_accel: where the chosen model runs. The GPU that probe_accel found, unless the weights
+# alone do not fit there: then loading is certain to fail, and the CPU is used instead.
+pick_accel() {
+  local need rec min
+  probe_accel
+  [ "$RUNTIME" = cpu ] && return 0
+  need=$(fsize "$MODEL")
+  [ "${FIELDKIT_VISION:-on}" != off ] && [ -f "$MMPROJ" ] && need=$(( need + $(fsize "$MMPROJ") ))
+  need=$(( need / 1048576 ))
+  # Some models keep part of their file off the GPU (large embedding tables); then the
+  # measured figure is the smaller one and the one that counts.
+  if [ "$MODEL" = "$BUNDLE/models/$MODEL_ID/model.gguf" ]; then
+    min=$(model_conf "$MODEL_ID" gpu_min_mib)
+    [ -n "$min" ] && [ "$min" -lt "$need" ] && need=$min
+  fi
+  if [ "$ACCEL" = auto ] && [ -n "$GPU_FREE" ] && [ "$GPU_FREE" -lt "$need" ]; then
+    WHY_CPU="${DEVICE:-the GPU} ($DEVICE_DESC) does not have the $(( need / 1024 + 1 )) GiB the model needs"
+    rec=$(recommend)
+    if [ $OS = macos ]; then note "fieldkit: $WHY_CPU; using the CPU."
+    else note "fieldkit: $WHY_CPU; using the CPU. (FIELDKIT_GPU=N picks another GPU, --gpu insists.)"; fi
+    [ -n "$rec" ] && [ "$rec" != "$MODEL_ID" ] && note "          A model in this folder that fits the GPU: $(model_name "$rec")  (fieldkit -m $rec)"
+    RUNTIME=cpu DEVICE= DEVICE_DESC= GPU_FREE=
+    drop_gpu_libs
+  fi
+  return 0
+}
+
+# How a model of this folder fits the memory that probe_accel found:
+#   full    with its full default context
+#   short   with a shorter context
+#   part    on a GPU: the weights fit, even the shortest context does not; llama.cpp then
+#           leaves layers of the model to the CPU
+#   no      not at all; on a GPU that means it runs on the CPU
+# Nothing is printed when it cannot be told (several GPUs). The figures are the model's
+# gpu_full_mib and gpu_min_mib in model.conf, measured with two conversations and vision loaded.
+model_fit() {
+  local id=$1 w full min
+  w=$(( ($(fsize "$BUNDLE/models/$id/model.gguf") + $(fsize "$BUNDLE/models/$id/mmproj.gguf")) / 1048576 ))
+  if [ "$RUNTIME" = cpu ]; then
+    if [ $(( $(mem_gb MemTotal) * 1024 )) -ge $((w + 3072)) ]; then echo full; else echo no; fi
+    return 0
+  fi
+  [ -n "$GPU_FREE" ] || return 0
+  min=$(model_conf "$id" gpu_min_mib); full=$(model_conf "$id" gpu_full_mib)
+  [ -n "$min" ] || min=$((w + w / 4 + 256))      # not measured: the weights and a small context
+  [ -n "$full" ] || full=$min
+  if [ "$GPU_FREE" -ge "$full" ]; then echo full
+  elif [ "$GPU_FREE" -ge "$min" ]; then echo short
+  elif [ "$GPU_FREE" -ge "$w" ]; then echo part
+  else echo no; fi
+}
+
+# The model of this folder that suits this machine best: the most capable one (rank in
+# model.conf) that fits it, with a full or a shorter context; of two equals, the one that
+# keeps its full context.
+recommend() {
+  local id rank score best= best_score=-1
+  for id in $(model_ids); do
+    rank=$(model_conf "$id" rank); rank=${rank:-0}
+    case $(model_fit "$id") in
+      full)  score=$((rank * 2 + 1)) ;;
+      short) score=$((rank * 2)) ;;
+      *) continue ;;
+    esac
+    if [ "$score" -gt "$best_score" ]; then best=$id best_score=$score; fi
+  done
+  echo "$best"
+}
+
+# ----------------------------------------------------------------------------- model server
+
+HOST=127.0.0.1 PORT= KEY= CTX=
+
+server_args() {  # fills SERVER_ARGS for the chosen runtime; FIT=1 when the context is left to the GPU's memory
+  local slots think cache ctx extra floor
+  FIT=0
+  if [ "$RUNTIME" = cpu ]; then
+    ctx=${FIELDKIT_CTX:-$(model_conf "$MODEL_ID" ctx_cpu)}; ctx=${ctx:-32768}
+    think=${FIELDKIT_THINK:-$(model_conf "$MODEL_ID" think_cpu)}; think=${think:-off}
+    cache=2048
+  else
+    ctx=${FIELDKIT_CTX:-$(model_conf "$MODEL_ID" ctx_gpu)}; ctx=${ctx:-131072}
+    think=${FIELDKIT_THINK:-$(model_conf "$MODEL_ID" think_gpu)}; think=${think:-on}
+    cache=8192
+  fi
+  slots=${FIELDKIT_SLOTS:-2}
+  case $ctx in ''|*[!0-9]*) die "FIELDKIT_CTX must be a number of tokens" ;; esac
+  SERVER_ARGS=(--model "$MODEL" --alias "$MODEL_ID" --parallel "$slots" --no-kv-unified
+               --cache-ram "$cache" --jinja --no-webui --offline)
+  if [ "$RUNTIME" = cpu ]; then
+    SERVER_ARGS+=(--ctx-size $((ctx * slots)) --n-gpu-layers 0)
+  elif [ -z "${FIELDKIT_CTX:-}" ] && [ "$(model_fit "$MODEL_ID")" != full ] && [ -n "$GPU_FREE" ]; then
+    # The model fits this GPU, its full context does not. llama.cpp then sizes the context
+    # itself to the memory that is free (--fit), down to $floor tokens per conversation;
+    # below that it leaves layers of the model to the CPU.
+    floor=$(model_conf "$MODEL_ID" ctx_min); floor=${floor:-16384}
+    [ "$floor" -gt "$ctx" ] && floor=$ctx
+    SERVER_ARGS+=(--fit on --fit-ctx $((floor * slots)) --fit-target "${FIELDKIT_FIT_MARGIN:-1024}")
+    FIT=1
+  else
+    # --no-kv-unified with an explicit total gives every slot exactly $ctx tokens.
+    SERVER_ARGS+=(--ctx-size $((ctx * slots)) --n-gpu-layers all)
+  fi
+  [ "$RUNTIME" != cpu ] && [ -n "$DEVICE" ] && SERVER_ARGS+=(--device "$DEVICE")
+  case $think in
+    on|off|minimal|low|medium|high|xhigh|max) ;;
+    *) die "FIELDKIT_THINK must be on, off, or an effort level: minimal, low, medium, high, xhigh, max" ;;
+  esac
+  if [ "$(model_conf "$MODEL_ID" reasoning)" = effort ]; then
+    # This model's chat template takes an effort level; "on" keeps the template's own default.
+    case $think in on) ;; off) SERVER_ARGS+=(--reasoning-effort none) ;; *) SERVER_ARGS+=(--reasoning-effort "$think") ;; esac
+  else
+    case $think in off) SERVER_ARGS+=(--reasoning off) ;; *) SERVER_ARGS+=(--reasoning on) ;; esac
+  fi
+  # Model-specific llama-server options, for example the sampling its publisher recommends.
+  extra=$(model_conf "$MODEL_ID" server_args)
+  # shellcheck disable=SC2206
+  [ -n "$extra" ] && SERVER_ARGS+=($extra)
+  if [ "${FIELDKIT_VISION:-on}" != off ] && [ -f "$MMPROJ" ]; then SERVER_ARGS+=(--mmproj "$MMPROJ"); fi
+  [ -n "${FIELDKIT_THREADS:-}" ] && SERVER_ARGS+=(--threads "$FIELDKIT_THREADS")
+  return 0
+}
+
+describe_accel() {
+  case $RUNTIME in
+    cpu)   echo "CPU ($(ncpu) threads available, $(mem_gb MemTotal) GiB RAM)" ;;
+    metal) echo "GPU ($DEVICE_DESC; Metal)" ;;
+    *)     echo "GPU ${DEVICE:+$DEVICE }($DEVICE_DESC; driver $DRIVER, runtime $RUNTIME)" ;;
+  esac
+}
+
+warn_memory() {
+  # On the CPU the model sits in RAM; on a Mac the GPU's memory is that same RAM.
+  [ "$RUNTIME" = cpu ] || [ $OS = macos ] || return 0
+  local need10 have
+  need10=$(( $(file_gb10 "$MODEL") + 30 ))
+  [ "${FIELDKIT_VISION:-on}" != off ] && [ -f "$MMPROJ" ] && need10=$(( need10 + $(file_gb10 "$MMPROJ") ))
+  have=$(mem_gb MemTotal)
+  if [ $((have * 10)) -lt "$need10" ]; then
+    note "fieldkit: this machine has $have GiB of RAM and the model needs about $(( (need10 + 9) / 10 )) GiB."
+    note "          It will start, but it will read from disk constantly and be very slow."
+  fi
+}
+
+# Said once when a model server starts: how the chosen model fits this machine, and which
+# model of this folder would suit it better. The choice stays with the user.
+advise() {
+  local fit rec
+  fit=$(model_fit "$MODEL_ID")
+  case $fit in full|'') return 0 ;; esac
+  case $RUNTIME:$fit in
+    cpu:*) ;;
+    *:short) note "fieldkit: $MODEL_NAME fits this GPU, its full context does not: conversations get a shorter one." ;;
+    *) note "fieldkit: $MODEL_NAME fits this GPU only in part; the rest of it runs on the CPU, which is slow." ;;
+  esac
+  rec=$(recommend)
+  [ -n "$rec" ] && [ "$rec" != "$MODEL_ID" ] && note "          Recommended on this machine: $(model_name "$rec")  (fieldkit -m $rec, or once and for all: fieldkit use $rec)"
+  return 0
+}
+
+# Programs that must outlive this terminal get a session of their own. macOS has no setsid
+# command; the bundled Python does the same there.
+DETACH=()
+detach_cmd() {
+  local s
+  DETACH=()
+  if s=$(command -v setsid 2>/dev/null) && [ -x "$s" ]; then DETACH=(setsid)
+  elif [ -x "$PYTHON" ]; then DETACH=("$PYTHON" -I -S -c 'import os, sys
+try:
+    os.setsid()
+except OSError:
+    pass
+os.execv(sys.argv[1], sys.argv[1:])'); fi
+}
+
+STARTED=0   # 1 in the process that started the model server (others join it)
+start_server() {
+  local i pid
+  pick_accel
+  server_args
+  warn_memory
+  advise
+  KEY=$(random_hex 24); [ -n "$KEY" ] || KEY=k$RANDOM$RANDOM$RANDOM$RANDOM
+  for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+    PORT=$((20000 + RANDOM % 20000))
+    port_free "$PORT" && break
+  done
+  runtime_cmd "$RUNTIME"
+  [ -f "$SERVER_LOG" ] && mv -f "$SERVER_LOG" "$SERVER_LOG.1" 2>/dev/null
+  note "Starting $MODEL_NAME on $(describe_accel)"
+  # Own session so that closing one terminal or pressing Ctrl-C does not take the server away
+  # from other fieldkit sessions using it.
+  detach_cmd
+  env -u LD_PRELOAD -u LD_LIBRARY_PATH LLAMA_API_KEY="$KEY" OPENSSL_CONF=/dev/null LLAMA_CACHE="$STATE/cache/llama" \
+    ${DETACH[@]+"${DETACH[@]}"} "${RT_CMD[@]}" "${SERVER_ARGS[@]}" --host 127.0.0.1 --port "$PORT" \
+    > "$SERVER_LOG" 2>&1 < /dev/null &
+  pid=$!
+  ( umask 077
+    printf 'pid=%s\nport=%s\nkey=%s\nruntime=%s\ndevice=%s\ngpu_libs=%s\nstarted=%s\nmodel=%s\nfit=%s\n' \
+      "$pid" "$PORT" "$KEY" "$RUNTIME" "$DEVICE" "$GPU_LIBS" "$(date +%s)" "$MODEL_ID" "$FIT" > "$SERVER_FILE" )
+  STARTED=1
+  GPU_LIBS_MINE=   # the link directory now belongs to the server's record; stop_server removes it
+}
+
+stop_server() {
+  local pid libs i
+  pid=$(server_get pid) || return 0
+  libs=$(server_get gpu_libs)
+  if server_alive; then
+    kill "$pid" 2>/dev/null
+    for i in $(seq 1 50); do kill -0 "$pid" 2>/dev/null || break; sleep 0.2; done
+    kill -0 "$pid" 2>/dev/null && kill -9 "$pid" 2>/dev/null
+  fi
+  rm -f "$SERVER_FILE"
+  case $libs in */fieldkit-gpu-libs-*|"$RUN"/gpu-libs-*) rm -rf "$libs" 2>/dev/null ;; esac
+}
+
+wait_ready() {
+  local pid start now waited=0 limit=${FIELDKIT_START_TIMEOUT:-1800} tty=0 props line re='([0-9]+)/([0-9]+)'
+  pid=$(server_get pid); PORT=$(server_get port); KEY=$(server_get key)
+  [ -t 2 ] && tty=1
+  start=$(date +%s)
+  until http_get 127.0.0.1 "$PORT" /health >/dev/null; do
+    if ! kill -0 "$pid" 2>/dev/null; then
+      [ $tty = 1 ] && printf '\r\033[K' >&2
+      note "fieldkit: the model server stopped while starting. Last lines of its log:"
+      tail -n 15 "$SERVER_LOG" >&2
+      note "Full log: $SERVER_LOG"
+      [ "$(server_get runtime)" != cpu ] && note "To run on the CPU instead: fieldkit --cpu   To pick another GPU: FIELDKIT_GPU=1 fieldkit"
+      # Clear its record and its driver links, unless another session has started a new server meanwhile.
+      lock; [ "$(server_get pid)" = "$pid" ] && stop_server; unlock
+      return 1
+    fi
+    now=$(date +%s); waited=$((now - start))
+    [ $waited -ge "$limit" ] && { note "fieldkit: the model did not finish loading in $limit s (see $SERVER_LOG)"; return 1; }
+    if [ $tty = 1 ]; then
+      if [ $waited -lt 20 ]; then printf '\rLoading the model... %ds' "$waited" >&2
+      else printf '\rLoading the model... %ds (the first start reads %s GiB from the drive)' "$waited" "$(( ($(file_gb10 "$MODEL") + 5) / 10 ))" >&2; fi
+    fi
+    sleep 1
+  done
+  [ $tty = 1 ] && [ $waited -gt 0 ] && printf '\r\033[K' >&2
+  props=$(http_get 127.0.0.1 "$PORT" /props "$KEY")
+  if [[ $props =~ \"n_ctx\":([0-9]+) ]]; then CTX=${BASH_REMATCH[1]}; else CTX=${FIELDKIT_CTX:-32768}; fi
+  RUNTIME=$(server_get runtime)
+  if [ $STARTED = 1 ] && [ "$(server_get fit)" = 1 ]; then
+    note "Context: $CTX tokens per conversation, sized to the memory that was free on the GPU."
+    line=$(grep -m1 -o 'offloaded [0-9]*/[0-9]* layers' "$SERVER_LOG" 2>/dev/null)
+    if [[ $line =~ $re ]] && [ "${BASH_REMATCH[1]}" != "${BASH_REMATCH[2]}" ]; then
+      note "Only ${BASH_REMATCH[1]} of the model's ${BASH_REMATCH[2]} layers fit on the GPU; the others run on the CPU."
+    fi
+  fi
+  return 0
+}
+
+SESSION_PID=${FIELDKIT_SESSION_PID:-$$}
+
+ensure_server() {
+  if [ -n "${FIELDKIT_SERVER_URL:-}" ]; then use_remote_server; return; fi
+  lock
+  if server_alive; then
+    [ "$ACCEL" != auto ] && [ "$CMD" != _server ] && note "fieldkit: using the model server that is already running ($(server_get runtime)); 'fieldkit stop' first to change the accelerator."
+  else
+    stop_server   # clears what a server that died left behind
+    start_server
+  fi
+  echo "$MODEL_ID" > "$RUN/sessions/$SESSION_PID"
+  unlock
+  wait_ready || exit 1
+  BASE_URL=http://127.0.0.1:$PORT/v1
+}
+
+use_remote_server() {
+  local url=${FIELDKIT_SERVER_URL%/} rest hostport
+  url=${url%/v1}
+  BASE_URL=$url/v1
+  KEY=${FIELDKIT_API_KEY:-none}
+  CTX=${FIELDKIT_CTX:-32768}
+  RUNTIME=remote
+  case $url in
+    http://*)
+      rest=${url#http://}; hostport=${rest%%/*}
+      HOST=${hostport%%:*}; PORT=${hostport##*:}; [ "$PORT" = "$hostport" ] && PORT=80
+      local props
+      props=$(http_get "$HOST" "$PORT" /props "$KEY") || die "cannot reach the model server at $url"
+      [ -z "${FIELDKIT_CTX:-}" ] && [[ $props =~ \"n_ctx\":([0-9]+) ]] && CTX=${BASH_REMATCH[1]} ;;
+  esac
+}
+
+session_end() {
+  local f p live=0 mine=0
+  lock
+  rm -f "$RUN/sessions/$SESSION_PID"
+  for f in "$RUN/sessions"/*; do
+    [ -e "$f" ] || continue
+    p=${f##*/}
+    if kill -0 "$p" 2>/dev/null; then
+      live=1
+      [ "$(cat "$f" 2>/dev/null)" = "$MODEL_ID" ] && mine=1
+    else rm -f "$f"; fi
+  done
+  # The server goes when the last session using this model ends; other models' servers stay.
+  [ -z "${FIELDKIT_SERVER_URL:-}" ] && [ $mine = 0 ] && stop_server
+  # The embedding server serves every session; it goes with the last one.
+  if [ $live = 0 ]; then local SERVER_FILE=$RUN/server-_embed; stop_server; fi
+  unlock
+  [ $live = 0 ] && rm -rf "$STATE/tmp"/* "$STATE/tmp"/.[!.]* 2>/dev/null
+  return 0
+}
+
+# ----------------------------------------------------------------------------- knowledge
+#
+# A knowledge base is a SQLite file, knowledge/<name>.db: text cut into passages, each with an
+# embedding (see lib/knowledge.py). Searching one needs the embedding model, served by a second,
+# small llama-server that is started the first time something is looked up and stopped with the
+# last session. For questions it always runs on the CPU: one question takes a fraction of a
+# second there, and the GPU's memory stays with the language model.
+
+knowledge_on() {  # is there something to search, and the means to search it?
+  local f
+  [ "${FIELDKIT_KNOWLEDGE:-on}" != off ] && [ -f "$EMBED_MODEL" ] && [ -x "$PYTHON" ] || return 1
+  for f in "$BUNDLE"/knowledge/*.db "$STATE"/knowledge/*.db; do [ -f "$f" ] && return 0; done
+  return 1
+}
+
+knowledge_py() {
+  FIELDKIT_HOME=$BUNDLE FIELDKIT_STATE=$STATE FIELDKIT_EMBED_URL=$EMBED_URL FIELDKIT_EMBED_KEY=$EMBED_KEY TMPDIR=$STATE/tmp \
+    "$PYTHON" -I -B "$BUNDLE/lib/knowledge.py" "$@"
+}
+
+# start_embed query|build: called with the lock held and SERVER_FILE pointing at the embedding
+# server's record. "build" is for embedding text in bulk: on the GPU when there is one, several
+# passages at a time.
+start_embed() {
+  local i pid slots=1 threads args
+  local MODEL=$EMBED_MODEL MMPROJ=/nonexistent GPU_LIBS_TAG=_embed
+  local RUNTIME=cpu DEVICE= DEVICE_DESC= DRIVER= WHY_CPU= GPU_FREE= GPU_LIBS= GPU_LIBS_MINE= PORT KEY
+  threads=${FIELDKIT_THREADS:-}
+  if [ "$1" = build ]; then
+    pick_accel
+    [ "$RUNTIME" != cpu ] && slots=${FIELDKIT_EMBED_PARALLEL:-2}
+    case $slots in ''|*[!0-9]*|0) die "FIELDKIT_EMBED_PARALLEL must be a number" ;; esac
+    note "Embedding on $(describe_accel)"
+  else
+    # A question is a few dozen tokens: more than four threads gain nothing.
+    i=$(ncpu); case $i in ''|*[!0-9]*) i=2 ;; esac; [ "$i" -gt 4 ] && i=4
+    if [ -z "$threads" ] || [ "$threads" -gt "$i" ]; then threads=$i; fi
+  fi
+  # A passage is at most 2000 characters, a few hundred tokens; 2048 tokens per slot is ample.
+  # An embedding model reads each text in one piece, so the batch must hold a full slot.
+  args=(--model "$EMBED_MODEL" --alias embed --embeddings --pooling mean
+        --ctx-size $((2048 * slots)) --parallel "$slots" --batch-size $((2048 * slots)) --ubatch-size $((2048 * slots))
+        --no-webui --offline)
+  [ -n "$threads" ] && args+=(--threads "$threads")
+  if [ "$RUNTIME" = cpu ]; then args+=(--n-gpu-layers 0)
+  else args+=(--n-gpu-layers all); [ -n "$DEVICE" ] && args+=(--device "$DEVICE"); fi
+  KEY=$(random_hex 24); [ -n "$KEY" ] || KEY=k$RANDOM$RANDOM$RANDOM$RANDOM
+  for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+    PORT=$((20000 + RANDOM % 20000))
+    port_free "$PORT" && break
+  done
+  runtime_cmd "$RUNTIME"
+  detach_cmd
+  env -u LD_PRELOAD -u LD_LIBRARY_PATH LLAMA_API_KEY="$KEY" OPENSSL_CONF=/dev/null LLAMA_CACHE="$STATE/cache/llama" \
+    ${DETACH[@]+"${DETACH[@]}"} "${RT_CMD[@]}" "${args[@]}" --host 127.0.0.1 --port "$PORT" \
+    > "$SERVER_LOG" 2>&1 < /dev/null &
+  pid=$!
+  ( umask 077
+    printf 'pid=%s\nport=%s\nkey=%s\nruntime=%s\ndevice=%s\ngpu_libs=%s\nstarted=%s\nmodel=%s\nmode=%s\nslots=%s\n' \
+      "$pid" "$PORT" "$KEY" "$RUNTIME" "$DEVICE" "$GPU_LIBS" "$(date +%s)" _embed "$1" "$slots" > "$SERVER_FILE" )
+}
+
+# ensure_embed [build]: sets EMBED_URL, EMBED_KEY and EMBED_SLOTS, starting the embedding
+# server unless one is running. FIELDKIT_EMBED_URL names one that is run elsewhere.
+EMBED_URL= EMBED_KEY= EMBED_SLOTS=1
+ensure_embed() {
+  local SERVER_FILE=$RUN/server-_embed SERVER_LOG=$STATE/logs/server-_embed.log pid port i=0
+  if [ -n "${FIELDKIT_EMBED_URL:-}" ]; then EMBED_URL=${FIELDKIT_EMBED_URL%/} EMBED_KEY=${FIELDKIT_EMBED_KEY:-none}; return 0; fi
+  [ -f "$EMBED_MODEL" ] || die "this folder has no embedding model (knowledge/embed.gguf), so knowledge bases cannot be searched or built"
+  lock
+  if [ "${1:-}" = build ] || ! server_alive; then
+    stop_server
+    start_embed "${1:-query}"
+  fi
+  unlock
+  pid=$(server_get pid); port=$(server_get port); EMBED_KEY=$(server_get key); EMBED_SLOTS=$(server_get slots)
+  until http_get 127.0.0.1 "$port" /health >/dev/null; do
+    if ! kill -0 "$pid" 2>/dev/null; then
+      note "fieldkit: the embedding server stopped while starting. Last lines of its log:"
+      tail -n 15 "$SERVER_LOG" >&2
+      lock; [ "$(server_get pid)" = "$pid" ] && stop_server; unlock
+      return 1
+    fi
+    i=$((i + 1))
+    [ $i -gt 1200 ] && { note "fieldkit: the embedding model did not finish loading (see $SERVER_LOG)"; return 1; }
+    sleep 0.5
+  done
+  EMBED_URL=http://127.0.0.1:$port/v1
+}
+
+stop_embed() {
+  local SERVER_FILE=$RUN/server-_embed
+  lock; stop_server; unlock
+}
+
+# ----------------------------------------------------------------------------- OpenCode
+
+# The configuration is handed to OpenCode through the environment, per session, so that
+# sessions sharing this folder never rewrite each other's settings.
+json_str() {  # a string as a JSON string
+  local s=$1
+  s=${s//\\/\\\\}; s=${s//\"/\\\"}
+  printf '"%s"' "$s"
+}
+
+opencode_config() {  # $1: chat | ask
+  local out rules input='"text"' name mcp=
+  out=$((CTX / 4)); [ $out -gt 16384 ] && out=16384; [ $out -lt 2048 ] && out=2048
+  [ "${FIELDKIT_VISION:-on}" != off ] && [ -f "$MMPROJ" ] && input='"text","image"'
+  name="$MODEL_NAME (local, $RUNTIME)"
+  if [ "$1" = ask ]; then
+    rules='{"action":"question","resource":"*","effect":"deny"},{"action":"subagent","resource":"*","effect":"deny"}'
+    [ $YES = 1 ] || rules=$rules',{"action":"shell","resource":"*","effect":"deny"}'
+  else
+    rules='{"action":"shell","resource":"*","effect":"ask"},{"action":"external_directory","resource":"*","effect":"ask"}'
+  fi
+  rules=$rules',{"action":"webfetch","resource":"*","effect":"deny"},{"action":"websearch","resource":"*","effect":"deny"},{"action":"browser","resource":"*","effect":"deny"}'
+  if knowledge_on; then
+    # The knowledge base reaches the model as two tools, knowledge_search and knowledge_read,
+    # from a small program OpenCode starts with the session (Model Context Protocol). The
+    # session id and state directory are given to that program only: a "fieldkit" command the
+    # model runs in its shell must stay a session of its own.
+    rules=$rules',{"action":"knowledge_*","resource":"*","effect":"allow"}'
+    mcp=$(cat <<EOF
+  "mcp": { "servers": { "knowledge": {
+    "type": "local",
+    "command": [$(json_str "$PYTHON"), "-I", "-B", $(json_str "$BUNDLE/lib/knowledge.py"), "mcp"],
+    "environment": { "FIELDKIT_HOME": $(json_str "$BUNDLE"), "FIELDKIT_STATE": $(json_str "$STATE"), "FIELDKIT_SESSION_PID": "$SESSION_PID" },
+    "timeout": { "startup": 60000, "catalog": 60000, "execution": 900000 },
+    "codemode": false
+  } } },
+EOF
+)
+  fi
+  cat <<EOF
+{
+  "model": "local/model",
+  "small_model": "local/model",
+  "update": "disable",
+  "autoupdate": false,
+  "share": "disabled",
+  "lsp": false,
+  "websearch": false,
+  "enabled_providers": ["local"],
+  "permissions": [$rules],
+$mcp
+  "providers": {
+    "local": {
+      "name": "This machine",
+      "package": "@opencode/ai/providers/openai-compatible",
+      "settings": { "baseURL": "$BASE_URL", "apiKey": "$KEY", "timeout": false, "headerTimeout": false, "chunkTimeout": false },
+      "compatibility": { "reasoningField": "reasoning_content" },
+      "models": {
+        "model": {
+          "name": "$name",
+          "limit": { "context": $CTX, "output": $out },
+          "capabilities": { "tools": true, "input": [$input] }
+        }
+      }
+    }
+  }
+}
+EOF
+}
+
+opencode_dirs() {  # keep everything OpenCode writes inside the state directory
+  export XDG_CONFIG_HOME=$STATE/config XDG_DATA_HOME=$STATE/data XDG_CACHE_HOME=$STATE/cache XDG_STATE_HOME=$STATE/xdg-state
+  # OpenCode unpacks native helpers into TMPDIR and loads them, so it must allow execution;
+  # /tmp often does not on hardened hosts.
+  if can_exec_in "$STATE/tmp"; then export TMPDIR=$STATE/tmp
+  else TMPDIR=$(scratch_dir) || return 1; export TMPDIR
+  fi
+}
+
+opencode_env() {
+  opencode_dirs || die "OpenCode needs a temporary directory that allows running programs, and $STATE/tmp does not.
+Set FIELDKIT_STATE to a directory on a filesystem that is not mounted noexec."
+  export OPENCODE_DISABLE_MODELS_FETCH=1 OPENCODE_DISABLE_AUTOUPDATE=1 OPENCODE_DISABLE_CLAUDE_CODE=1
+  export OPENCODE_RIPGREP_PATH=$RG
+  if [ $OS = macos ]; then export PATH=$BUNDLE/macos/bin:$BUNDLE/bin:$PATH; else export PATH=$BUNDLE/bin:$PATH; fi
+  export NO_PROXY=127.0.0.1,localhost${NO_PROXY:+,$NO_PROXY} no_proxy=127.0.0.1,localhost${no_proxy:+,$no_proxy}
+  export FIELDKIT_HOME=$BUNDLE
+  # The standing instructions: the part about the knowledge base only when there is one.
+  { cat "$BUNDLE/config/AGENTS.md"
+    if knowledge_on; then
+      cat "$BUNDLE/config/AGENTS.knowledge.md"
+      printf '\nThe knowledge base holds: %s.\n' "$(knowledge_py list --brief 2>/dev/null)"
+    fi
+  } > "$STATE/config/opencode/AGENTS.md" 2>/dev/null
+  OPENCODE_CONFIG_CONTENT=$(opencode_config "$1")
+  export OPENCODE_CONFIG_CONTENT
+}
+
+begin_session() {
+  check_exec
+  pick_state
+  pick_workspace
+  [ $STATE_EPHEMERAL = 1 ] && note "fieldkit: $BUNDLE is read-only; conversations are kept in $STATE until reboot (set FIELDKIT_STATE to keep them)."
+  trap 'session_end' EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM HUP
+}
+
+# ----------------------------------------------------------------------------- commands
+
+cmd_chat() {
+  local args=(--standalone)
+  begin_session
+  ensure_server
+  opencode_env chat
+  [ $CONTINUE = 1 ] && args+=(--continue)
+  cd "$WORKSPACE" || exit 1
+  "$OPENCODE" "${args[@]}" ${PASS[@]+"${PASS[@]}"} ${ARGS[@]+"${ARGS[@]}"}
+}
+
+cmd_ask() {
+  local question args=(run --standalone --auto) f
+  if [ ${#ARGS[@]} -gt 0 ]; then question="${ARGS[*]}"
+  elif [ ! -t 0 ]; then question=$(cat)
+  else die 'what is the question?   fieldkit ask "..."'; fi
+  [ -n "$question" ] || die "the question is empty"
+  begin_session
+  ensure_server
+  opencode_env ask
+  [ $JSON = 1 ] && args+=(--format json)
+  [ $CONTINUE = 1 ] && args+=(--continue)
+  for f in ${FILES[@]+"${FILES[@]}"}; do
+    case $f in /*) ;; *) f=$PWD/$f ;; esac
+    [ -f "$f" ] || die "no such file: $f"
+    args+=(--file "$f")
+  done
+  cd "$WORKSPACE" || exit 1
+  "$OPENCODE" "${args[@]}" ${PASS[@]+"${PASS[@]}"} "$question" < /dev/null
+}
+
+cmd_add() {
+  local args=()
+  [ ${#ARGS[@]} -gt 0 ] || die "which files?   fieldkit add report.pdf notes.docx scans/"
+  begin_session
+  [ -x "$PYTHON" ] || die "the document converter is missing from this folder"
+  if [ $OCR = 0 ] || [ "${FIELDKIT_VISION:-on}" = off ] || [ ! -f "$MMPROJ" ]; then args+=(--no-vision); fi
+  [ $FORCE = 1 ] && args+=(--force)
+  export FIELDKIT_SESSION_PID=$$ FIELDKIT_ACCEL=$ACCEL FIELDKIT_MODEL=$MODEL_ID
+  # The cache and temp settings matter: onnxruntime (file-type detection) drops a device-id
+  # file into the cache directory and a session file into the temp directory when it loads.
+  XDG_CACHE_HOME=$STATE/cache TMPDIR=$STATE/tmp PYTHONDONTWRITEBYTECODE=1 "$PYTHON" -I -B "$BUNDLE/lib/ingest.py" \
+    --workspace "$WORKSPACE" --launcher "$BUNDLE/fieldkit" ${args[@]+"${args[@]}"} -- "${ARGS[@]}"
+}
+
+cmd_search() {
+  local args=()
+  [ ${#ARGS[@]} -gt 0 ] || die 'what are you looking for?   fieldkit search "..."'
+  check_exec
+  pick_state
+  [ -x "$PYTHON" ] || die "the Python runtime is missing from this folder"
+  trap 'session_end' EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM HUP
+  # A session of its own, so that the embedding server outlives this search only if another
+  # session is using it.
+  [ -e "$RUN/sessions/$SESSION_PID" ] || echo _knowledge > "$RUN/sessions/$SESSION_PID"
+  ensure_embed || exit 1
+  [ -n "$HITS" ] && args+=(-n "$HITS")
+  [ -n "$KB_ONLY" ] && args+=(--kb "$KB_ONLY")
+  [ $JSON = 1 ] && args+=(--json)
+  knowledge_py search ${args[@]+"${args[@]}"} -- "${ARGS[*]}"
+}
+
+cmd_kb() {
+  local sub=${ARGS[0]:-list} name db dir args=() rc
+  check_exec
+  pick_state
+  [ -x "$PYTHON" ] || die "the Python runtime is missing from this folder"
+  case $sub in
+    list)
+      knowledge_py list
+      [ -f "$EMBED_MODEL" ] || note "fieldkit: the embedding model (knowledge/embed.gguf) is missing; knowledge bases cannot be searched."
+      ;;
+    build|compact)
+      name=${ARGS[1]:-}
+      [ -n "$name" ] || die "which knowledge base?   fieldkit kb $sub NAME$( [ $sub = build ] && echo ' FILE...')"
+      case $name in
+        */*|*.db) db=$name ;;     # a file of your choice, for example on a faster drive
+        *)
+          [[ $name =~ ^[a-z0-9][a-z0-9._-]*$ ]] || die "a knowledge base name is made of lower-case letters, digits, dots and dashes"
+          dir=$BUNDLE/knowledge
+          if [ $sub = build ] && ! { mkdir -p "$dir" 2>/dev/null && [ -w "$dir" ]; }; then dir=$STATE/knowledge; mkdir -p "$dir" || die "cannot write to $dir"; fi
+          [ $sub = compact ] && [ ! -f "$dir/$name.db" ] && dir=$STATE/knowledge
+          db=$dir/$name.db ;;
+      esac
+      if [ $sub = compact ]; then
+        [ -f "$db" ] || die "no such knowledge base: $name"
+        knowledge_py compact "$db"; return
+      fi
+      [ ${#ARGS[@]} -ge 3 ] || die "which text?   fieldkit kb build NAME FILE...   (.jsonl, .jsonl.gz, .md, .txt, or directories of them)"
+      trap '[ -z "${FIELDKIT_EMBED_URL:-}" ] && stop_embed; session_end' EXIT
+      trap 'exit 130' INT
+      trap 'exit 143' TERM HUP
+      [ -e "$RUN/sessions/$SESSION_PID" ] || echo _knowledge > "$RUN/sessions/$SESSION_PID"
+      ensure_embed build || exit 1
+      [ -n "$KB_SOURCE" ] && args+=(--source "$KB_SOURCE")
+      [ -n "$KB_LIMIT" ] && args+=(--limit "$KB_LIMIT")
+      [ $KB_COARSE = 1 ] && args+=(--coarse)
+      [ -n "${FIELDKIT_KB_VECTORS:-}" ] && args+=(--keep-vectors "$FIELDKIT_KB_VECTORS")    # see test/kb-recall.py
+      # Requests in flight: enough to keep every slot of the embedding server busy.
+      args+=(--workers "${FIELDKIT_KB_WORKERS:-$(( EMBED_SLOTS > 1 ? EMBED_SLOTS : 2 ))}")
+      note "Building $db"
+      knowledge_py build "$db" "${args[@]}" -- "${ARGS[@]:2}"; rc=$?
+      [ $rc = 0 ] && case $db in "$BUNDLE"/knowledge/*|"$STATE"/knowledge/*) ;; *) note "Put the file into $BUNDLE/knowledge/ to have it searched." ;; esac
+      return $rc
+      ;;
+    *) die "fieldkit kb: list, build or compact (try: fieldkit help)" ;;
+  esac
+}
+
+# Used by the knowledge tools of a running session: start (or join) the embedding server and
+# print where it is. The session that asked is already registered; when this is run by hand,
+# the server stays until the next session ends or "fieldkit stop".
+cmd_embed_internal() {
+  pick_state
+  [ -e "$RUN/sessions/$SESSION_PID" ] || echo _knowledge > "$RUN/sessions/$SESSION_PID"
+  ensure_embed || exit 1
+  printf '%s %s\n' "$EMBED_URL" "$EMBED_KEY"
+}
+
+# Used by the document converter when it meets a scanned page: start (or join) the model
+# server on behalf of the running "fieldkit add" and print where it is.
+cmd_server_internal() {
+  pick_state
+  ensure_server
+  printf '%s %s\n' "$BASE_URL" "$KEY"
+}
+
+cmd_serve() {
+  check_exec
+  pick_state
+  GPU_LIBS_TAG=serve-$$
+  pick_accel
+  server_args
+  warn_memory
+  KEY=${FIELDKIT_API_KEY:-}
+  case $SERVE_HOST in
+    127.*|localhost|::1) ;;
+    *) [ -n "$KEY" ] || { KEY=$(random_hex 24); note "API key for clients (set FIELDKIT_API_KEY to choose your own): $KEY"; } ;;
+  esac
+  runtime_cmd "$RUNTIME"
+  note "Serving $MODEL_NAME on $(describe_accel)"
+  note "OpenAI-compatible API: http://$SERVE_HOST:$SERVE_PORT/v1     stop with Ctrl-C"
+  [ -n "$KEY" ] && export LLAMA_API_KEY=$KEY
+  local pid rc=0 stopped=0
+  env -u LD_PRELOAD -u LD_LIBRARY_PATH OPENSSL_CONF=/dev/null LLAMA_CACHE="$STATE/cache/llama" \
+    "${RT_CMD[@]}" "${SERVER_ARGS[@]}" --host "$SERVE_HOST" --port "$SERVE_PORT" ${PASS[@]+"${PASS[@]}"} < /dev/null &
+  pid=$!
+  trap 'stopped=1; kill "$pid" 2>/dev/null' INT TERM HUP
+  while kill -0 "$pid" 2>/dev/null; do wait "$pid"; rc=$?; done
+  drop_gpu_libs
+  [ $stopped = 1 ] && return 0
+  return $rc
+}
+
+cmd_verify() {
+  [ -r "$BUNDLE/MANIFEST.sha256" ] || die "MANIFEST.sha256 is missing from this folder"
+  local sum
+  if command -v sha256sum >/dev/null 2>&1; then sum=(sha256sum --quiet -c)
+  elif command -v shasum >/dev/null 2>&1; then sum=(shasum -a 256 --quiet -c)       # macOS
+  else die "neither sha256sum nor shasum is available on this machine"; fi
+  echo "Checking every file against MANIFEST.sha256 (this reads the whole folder)..."
+  if (cd "$BUNDLE" && "${sum[@]}" MANIFEST.sha256); then echo "All files are intact."
+  else echo "Some files are damaged or missing; copy the folder again."; return 1; fi
+}
+
+# The list of models, each with how it fits this machine. Which one to use is the user's
+# decision; this only says what to expect and which one suits the machine best.
+cmd_models() {
+  local id first=1 rec fit how
+  pick_state
+  GPU_LIBS_TAG=models-$$
+  probe_accel 2>/dev/null
+  rec=$(recommend)
+  echo "Models in this folder, and how each would run here: on the $(describe_accel)"
+  echo
+  for id in $(model_ids); do
+    model_line "$id" "$( [ $first = 1 ] && echo '   (default)')"
+    first=0
+    fit=$(model_fit "$id")
+    case $RUNTIME:$fit in
+      cpu:full) how="fits in this machine's memory; on a CPU answers come slowly" ;;
+      cpu:no)   how="needs more memory than this machine has" ;;
+      *:full)   how="fits, with its full context" ;;
+      *:short)  how="fits, with a shorter context" ;;
+      *:part)   how="fits this GPU only in part: the rest of it would run on the CPU, slowly" ;;
+      *:no)     how="too large for this GPU: it would run on the CPU, slowly" ;;
+      *)        how= ;;
+    esac
+    [ -n "$how" ] && echo "                   here: $how$( [ "$id" = "$rec" ] && echo '   <- recommended on this machine')"
+  done
+  drop_gpu_libs
+  echo
+  echo "Use one with:  fieldkit -m NAME   (part of a name is enough; FIELDKIT_MODEL=NAME does the same)"
+  echo "Keep one as the default with:  fieldkit use NAME"
+}
+
+cmd_use() {
+  [ ${#ARGS[@]} -gt 0 ] || { cmd_models; return; }
+  MODEL_WANT=${ARGS[0]}
+  pick_model      # takes part of a name, or stops with the list of models
+  pick_state
+  [ $STATE_EPHEMERAL = 0 ] || die "this folder is read-only, so the choice cannot be kept; set FIELDKIT_MODEL=$MODEL_ID in the environment instead"
+  if [ "$MODEL_ID" = "$(info default_model)" ]; then rm -f "$STATE/model"      # the folder's own default: nothing to keep
+  else echo "$MODEL_ID" > "$STATE/model" || die "cannot write to $STATE"; fi
+  echo "$MODEL_NAME is now the model this folder starts with."
+}
+
+cmd_status() {
+  pick_state
+  local f s id n any=0
+  for f in "$RUN"/server-*; do
+    [ -e "$f" ] || continue
+    SERVER_FILE=$f id=${f##*/server-}
+    server_alive || continue
+    if [ "$id" = _embed ]; then
+      echo "Knowledge search: embedding server running, pid $(server_get pid), port $(server_get port), runtime $(server_get runtime)."
+      echo "  Log: $STATE/logs/server-$id.log"
+      continue
+    fi
+    any=1 n=0
+    for s in "$RUN/sessions"/*; do
+      [ -e "$s" ] && kill -0 "${s##*/}" 2>/dev/null && [ "$(cat "$s" 2>/dev/null)" = "$id" ] && n=$((n + 1))
+    done
+    echo "$(model_name "$id"): model server running, pid $(server_get pid), port $(server_get port), runtime $(server_get runtime)$( d=$(server_get device); [ -n "$d" ] && echo " on $d"), $n session(s)."
+    echo "  Log: $STATE/logs/server-$id.log"
+  done
+  [ $any = 1 ] || echo "Model server not running. It starts with 'fieldkit' and stops when the last session ends."
+}
+
+cmd_stop() {
+  pick_state
+  local f any=0
+  lock
+  for f in "$RUN"/server-*; do
+    [ -e "$f" ] || continue
+    SERVER_FILE=$f
+    if ! server_alive; then stop_server
+    elif [ "${f##*/server-}" = _embed ]; then stop_server; echo "Embedding server stopped (knowledge search)."
+    else stop_server; any=1; echo "Model server stopped ($(model_name "${f##*/server-}")).";  fi
+  done
+  unlock
+  [ $any = 1 ] || echo "Model server was not running."
+}
+
+cmd_doctor() {
+  local ok=1 rt gpus rec
+  echo "Fieldkit $(info version)"
+  echo "  folder       $BUNDLE"
+  echo "  model        $MODEL_NAME, $(( ($(file_gb10 "$MODEL") + 5) / 10 )) GiB$( [ -f "$MMPROJ" ] && echo ', with vision')"
+  for rt in $(model_ids); do
+    [ "$rt" = "$MODEL_ID" ] || echo "               also here: $(model_name "$rt")  (fieldkit -m $rt)"
+  done
+  echo "  components   llama.cpp $(info llama_cpp), OpenCode $(info opencode)"
+  if [ $OS = macos ]; then
+    echo "  machine      macOS $(sw_vers -productVersion 2>/dev/null), $(sysctl -n machdep.cpu.brand_string 2>/dev/null), $(ncpu) CPU threads, $(mem_gb MemTotal) GiB RAM ($(mem_gb MemAvailable) GiB available)"
+    rt=$(sw_vers -productVersion 2>/dev/null); rt=${rt%%.*}
+    case $rt in ''|*[!0-9]*) ;; *) [ "$rt" -lt 14 ] && echo "               WARNING: macOS 14 or newer is needed; on this version documents and the knowledge base will not work" ;; esac
+  else
+    echo "  machine      $(uname -r), $(ncpu) CPU threads, $(mem_gb MemTotal) GiB RAM ($(mem_gb MemAvailable) GiB available)"
+  fi
+  if run_loader; then echo "  execution    ok"; else echo "  execution    BLOCKED: programs cannot be run from this folder (noexec mount or security policy)"; ok=0; fi
+  [ -x "$OPENCODE" ] || { echo "  opencode     not executable"; ok=0; }
+  if [ $ok = 1 ]; then
+    pick_state
+    GPU_LIBS_TAG=doctor-$$
+    echo "  state        $STATE$( [ $STATE_EPHEMERAL = 1 ] && echo '  (temporary: this folder is read-only)')"
+    if [ $OS = macos ]; then
+      gpus=$(list_gpus metal)
+      if [ -n "$gpus" ]; then echo "$gpus" | while read -r n t f d; do echo "  metal        works; $d, ${f} of ${t} MiB free"; done
+      else echo "  metal        no GPU found"; fi
+    elif DRIVER=$(nvidia_driver); then
+      echo "  nvidia       driver $DRIVER"
+      if rt=$(nvidia_libdir); then
+        echo "  libcuda      $rt/libcuda.so.1"
+        make_gpu_libs "$rt"
+        for rt in cuda13 cuda12; do
+          gpus=$(list_gpus $rt)
+          if [ -n "$gpus" ]; then echo "  $rt       works; devices:"; echo "$gpus" | while read -r n t f d; do echo "                 $n  $d  ${f} of ${t} MiB free"; done
+          else echo "  $rt       no devices (needs driver $( [ $rt = cuda13 ] && echo 580 || echo 570 ) or newer)"; fi
+        done
+        drop_gpu_libs
+      else
+        echo "  libcuda      NOT FOUND (set FIELDKIT_NVIDIA_LIBDIR to the directory holding libcuda.so.1)"
+      fi
+    else
+      echo "  nvidia       no driver loaded"
+    fi
+    ACCEL=${FIELDKIT_ACCEL:-auto}
+    ( probe_accel 2>/dev/null; rec=$(recommend)
+      pick_accel 2>/dev/null; echo "  will use     $(describe_accel)"
+      [ "$RUNTIME" = cpu ] && [ -n "$WHY_CPU" ] && { [ -n "$DRIVER" ] || [ $OS = macos ]; } && echo "               because $WHY_CPU"
+      warn_memory 2>&1 | sed -e 's/^fieldkit: /               WARNING: /;t' -e 's/^          /               /'
+      case $RUNTIME:$(model_fit "$MODEL_ID") in
+        cpu:*) ;;
+        *:full)  echo "               $MODEL_NAME fits there with its full context" ;;
+        *:short) echo "               $MODEL_NAME fits there with a shorter context" ;;
+        *:part)  echo "               $MODEL_NAME fits there only in part; the rest of it would run on the CPU" ;;
+      esac
+      [ -n "$rec" ] && [ "$rec" != "$MODEL_ID" ] && echo "  recommended  $(model_name "$rec") suits this machine better  (fieldkit -m $rec, or: fieldkit use $rec)"
+      drop_gpu_libs )
+    runtime_cmd cpu
+    env -u LD_PRELOAD -u LD_LIBRARY_PATH "${RT_CMD[@]}" --version >/dev/null 2>&1 \
+      && echo "  runtime      ok" || { echo "  runtime      FAILED to start"; ok=0; }
+    if ! ( opencode_dirs ) 2>/dev/null; then
+      echo "  opencode     no temporary directory that allows running programs (see FIELDKIT_STATE)"; ok=0
+    elif ( opencode_dirs; "$OPENCODE" --version >/dev/null 2>&1 ); then echo "  opencode     ok"
+    else echo "  opencode     FAILED to start (needs $( [ $OS = macos ] && echo 'macOS 13' || echo 'glibc 2.17' ) or newer on the host)"; ok=0
+    fi
+    [ -x "$PYTHON" ] && XDG_CACHE_HOME=$STATE/cache TMPDIR=$STATE/tmp "$PYTHON" -I -B -c 'import markitdown, pypdfium2' 2>/dev/null && echo "  converter    ok" || echo "  converter    not working ('fieldkit add' is unavailable; chat still works)"
+    if [ "${FIELDKIT_KNOWLEDGE:-on}" = off ]; then echo "  knowledge    switched off (FIELDKIT_KNOWLEDGE=off)"
+    elif knowledge_on; then
+      rt=$(knowledge_py list --brief 2>&1) && echo "  knowledge    $rt" || echo "  knowledge    not working: $rt"
+    elif [ ! -f "$EMBED_MODEL" ]; then echo "  knowledge    none (no embedding model in this folder)"
+    else echo "  knowledge    none (no knowledge base in $BUNDLE/knowledge)"; fi
+  fi
+  [ $ok = 1 ] && echo "Ready." || { echo "Not ready, see above."; return 1; }
+}
+
+case $CMD in
+  help|version|verify) ;;
+  *) pick_model ;;
+esac
+
+case $CMD in
+  help) usage ;;
+  version) echo "Fieldkit $(info version) ($(for id in $(model_ids); do printf '%s; ' "$(model_name "$id")"; done)llama.cpp $(info llama_cpp); OpenCode $(info opencode))" ;;
+  models) cmd_models ;;
+  use) cmd_use ;;
+  chat) cmd_chat ;;
+  ask) cmd_ask ;;
+  add) cmd_add ;;
+  search) cmd_search ;;
+  kb) cmd_kb ;;
+  serve) cmd_serve ;;
+  status) cmd_status ;;
+  stop) cmd_stop ;;
+  doctor) cmd_doctor ;;
+  verify) cmd_verify ;;
+  _server) cmd_server_internal ;;
+  _embed) cmd_embed_internal ;;
+esac

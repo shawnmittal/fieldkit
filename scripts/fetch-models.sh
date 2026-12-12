@@ -1,19 +1,19 @@
 #!/usr/bin/env bash
-# Download the model files for one profile and verify them against the pinned checksums.
+# Download the files of one model and verify them against the pinned checksums.
 # Needs internet access. Files are cached by checksum and staged, under fixed names, in
-# work/models/<profile>/ so the bundle never depends on upstream file names.
+# work/models/<id>/ so the bundle never depends on upstream file names.
 #
-#   scripts/fetch-models.sh [profile]        profile: gemma-4-26b (default) or test
+#   scripts/fetch-models.sh <id>             an id from models/models.tsv, e.g. inkling-2-mini
 #   MODEL_CACHE=/path                        reuse an existing cache directory
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-PROFILE="${1:-gemma-4-26b}"
+PROFILE="${1:?usage: fetch-models.sh <model id>}"
 CACHE="${MODEL_CACHE:-models/cache}"
 STAGE="work/models/$PROFILE"
 HF="${HF_ENDPOINT:-https://huggingface.co}"
 
-grep -q "^$PROFILE	" models/models.tsv || { echo "unknown profile: $PROFILE" >&2; exit 1; }
+grep -q "^$PROFILE	" models/models.tsv || { echo "unknown model: $PROFILE (see models/models.tsv)" >&2; exit 1; }
 mkdir -p "$CACHE" "$STAGE"
 
 while IFS=$'\t' read -r profile role repo rev file sha bytes; do
