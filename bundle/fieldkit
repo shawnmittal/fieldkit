@@ -383,7 +383,7 @@ http_get() {
   )
 }
 
-port_free() { ! (exec 2>/dev/null; exec 9<>"/dev/tcp/127.0.0.1/$1") ; }
+port_free() { ! grep -qsx "port=$1" "$RUN"/server-* 2>/dev/null && ! (exec 2>/dev/null; exec 9<>"/dev/tcp/127.0.0.1/$1") ; }
 
 random_hex() { od -An -N"$1" -tx1 /dev/urandom 2>/dev/null | tr -d ' \n'; }
 
@@ -907,7 +907,10 @@ session_end() {
   # The server goes when the last session using this model ends; other models' servers stay.
   [ -z "${FIELDKIT_SERVER_URL:-}" ] && [ $mine = 0 ] && stop_server
   # The embedding server serves every session; it goes with the last one.
-  if [ $live = 0 ]; then local SERVER_FILE=$RUN/server-_embed; stop_server; fi
+  if [ $live = 0 ]; then
+    local SERVER_FILE
+    for f in "$RUN"/server-_embed*; do [ -e "$f" ] || continue; SERVER_FILE=$f; stop_server; done
+  fi
   unlock
   [ $live = 0 ] && rm -rf "$STATE/tmp"/* "$STATE/tmp"/.[!.]* 2>/dev/null
   return 0
@@ -937,8 +940,8 @@ knowledge_py() {
 # server's record. "build" is for embedding text in bulk: on the GPU when there is one, several
 # passages at a time.
 start_embed() {
-  local i pid slots=1 threads args
-  local MODEL=$EMBED_MODEL MMPROJ=/nonexistent GPU_LIBS_TAG=_embed
+  local i pid slots=1 threads args tag=${2:-_embed}
+  local MODEL=$EMBED_MODEL MMPROJ=/nonexistent GPU_LIBS_TAG=$tag
   local RUNTIME=cpu DEVICE= DEVICE_DESC= DRIVER= WHY_CPU= GPU_FREE= GPU_LIBS= GPU_LIBS_MINE= PORT KEY
   threads=${FIELDKIT_THREADS:-}
   if [ "$1" = build ]; then
@@ -972,20 +975,21 @@ start_embed() {
   pid=$!
   ( umask 077
     printf 'pid=%s\nport=%s\nkey=%s\nruntime=%s\ndevice=%s\ngpu_libs=%s\nstarted=%s\nmodel=%s\nmode=%s\nslots=%s\n' \
-      "$pid" "$PORT" "$KEY" "$RUNTIME" "$DEVICE" "$GPU_LIBS" "$(date +%s)" _embed "$1" "$slots" > "$SERVER_FILE" )
+      "$pid" "$PORT" "$KEY" "$RUNTIME" "$DEVICE" "$GPU_LIBS" "$(date +%s)" "$tag" "$1" "$slots" > "$SERVER_FILE" )
 }
 
 # ensure_embed [build]: sets EMBED_URL, EMBED_KEY and EMBED_SLOTS, starting the embedding
 # server unless one is running. FIELDKIT_EMBED_URL names one that is run elsewhere.
 EMBED_URL= EMBED_KEY= EMBED_SLOTS=1
 ensure_embed() {
-  local SERVER_FILE=$RUN/server-_embed SERVER_LOG=$STATE/logs/server-_embed.log pid port i=0
+  local tag=_embed; [ "${1:-}" = build ] && tag=_embed-$$
+  local SERVER_FILE=$RUN/server-$tag SERVER_LOG=$STATE/logs/server-$tag.log pid port i=0
   if [ -n "${FIELDKIT_EMBED_URL:-}" ]; then EMBED_URL=${FIELDKIT_EMBED_URL%/} EMBED_KEY=${FIELDKIT_EMBED_KEY:-none}; return 0; fi
   [ -f "$EMBED_MODEL" ] || die "this folder has no embedding model (knowledge/embed.gguf), so knowledge bases cannot be searched or built"
   lock
   if [ "${1:-}" = build ] || ! server_alive; then
     stop_server
-    start_embed "${1:-query}"
+    start_embed "${1:-query}" "$tag"
   fi
   unlock
   pid=$(server_get pid); port=$(server_get port); EMBED_KEY=$(server_get key); EMBED_SLOTS=$(server_get slots)
@@ -1004,7 +1008,8 @@ ensure_embed() {
 }
 
 stop_embed() {
-  local SERVER_FILE=$RUN/server-_embed
+  local tag=_embed; [ "${1:-}" = build ] && tag=_embed-$$
+  local SERVER_FILE=$RUN/server-$tag
   lock; stop_server; unlock
 }
 
@@ -1111,6 +1116,7 @@ begin_session() {
   pick_state
   pick_workspace
   [ $STATE_EPHEMERAL = 1 ] && note "fieldkit: $BUNDLE is read-only; conversations are kept in $STATE until reboot (set FIELDKIT_STATE to keep them)."
+  [ -e "$RUN/sessions/$SESSION_PID" ] || echo _session > "$RUN/sessions/$SESSION_PID"
   trap 'session_end' EXIT
   trap 'exit 130' INT
   trap 'exit 143' TERM HUP
@@ -1158,7 +1164,7 @@ cmd_add() {
   export FIELDKIT_SESSION_PID=$$ FIELDKIT_ACCEL=$ACCEL FIELDKIT_MODEL=$MODEL_ID
   # The cache and temp settings matter: onnxruntime (file-type detection) drops a device-id
   # file into the cache directory and a session file into the temp directory when it loads.
-  XDG_CACHE_HOME=$STATE/cache TMPDIR=$STATE/tmp PYTHONDONTWRITEBYTECODE=1 "$PYTHON" -I -B "$BUNDLE/lib/ingest.py" \
+  FIELDKIT_STATE=$STATE XDG_CACHE_HOME=$STATE/cache TMPDIR=$STATE/tmp PYTHONDONTWRITEBYTECODE=1 "$PYTHON" -I -B "$BUNDLE/lib/ingest.py" \
     --workspace "$WORKSPACE" --launcher "$BUNDLE/fieldkit" ${args[@]+"${args[@]}"} -- "${ARGS[@]}"
 }
 
@@ -1208,7 +1214,7 @@ cmd_kb() {
         knowledge_py compact "$db"; return
       fi
       [ ${#ARGS[@]} -ge 3 ] || die "which text?   fieldkit kb build NAME FILE...   (.jsonl, .jsonl.gz, .md, .txt, or directories of them)"
-      trap '[ -z "${FIELDKIT_EMBED_URL:-}" ] && stop_embed; session_end' EXIT
+      trap '[ -z "${FIELDKIT_EMBED_URL:-}" ] && stop_embed build; session_end' EXIT
       trap 'exit 130' INT
       trap 'exit 143' TERM HUP
       [ -e "$RUN/sessions/$SESSION_PID" ] || echo _knowledge > "$RUN/sessions/$SESSION_PID"
@@ -1221,6 +1227,7 @@ cmd_kb() {
       args+=(--workers "${FIELDKIT_KB_WORKERS:-$(( EMBED_SLOTS > 1 ? EMBED_SLOTS : 2 ))}")
       note "Building $db"
       knowledge_py build "$db" "${args[@]}" -- "${ARGS[@]:2}"; rc=$?
+      [ $rc = 0 ] && mv -f "$STATE/logs/server-_embed-$$.log" "$STATE/logs/server-_embed-build.log" 2>/dev/null
       [ $rc = 0 ] && case $db in "$BUNDLE"/knowledge/*|"$STATE"/knowledge/*) ;; *) note "Put the file into $BUNDLE/knowledge/ to have it searched." ;; esac
       return $rc
       ;;
@@ -1336,11 +1343,12 @@ cmd_status() {
     [ -e "$f" ] || continue
     SERVER_FILE=$f id=${f##*/server-}
     server_alive || continue
-    if [ "$id" = _embed ]; then
-      echo "Knowledge search: embedding server running, pid $(server_get pid), port $(server_get port), runtime $(server_get runtime)."
-      echo "  Log: $STATE/logs/server-$id.log"
-      continue
-    fi
+    case $id in
+      _embed|_embed-*)
+        echo "Knowledge search: embedding server running, pid $(server_get pid), port $(server_get port), runtime $(server_get runtime)."
+        echo "  Log: $STATE/logs/server-$id.log"
+        continue ;;
+    esac
     any=1 n=0
     for s in "$RUN/sessions"/*; do
       [ -e "$s" ] && kill -0 "${s##*/}" 2>/dev/null && [ "$(cat "$s" 2>/dev/null)" = "$id" ] && n=$((n + 1))
@@ -1361,9 +1369,11 @@ cmd_stop() {
   for f in "$RUN"/server-*; do
     [ -e "$f" ] || continue
     SERVER_FILE=$f
-    if ! server_alive; then stop_server
-    elif [ "${f##*/server-}" = _embed ]; then stop_server; echo "Embedding server stopped (knowledge search)."
-    else stop_server; any=1; echo "Model server stopped ($(model_name "${f##*/server-}")).";  fi
+    if ! server_alive; then stop_server; continue; fi
+    case ${f##*/server-} in
+      _embed|_embed-*) stop_server; echo "Embedding server stopped (knowledge search)." ;;
+      *) stop_server; any=1; echo "Model server stopped ($(model_name "${f##*/server-}"))." ;;
+    esac
   done
   unlock
   [ $any = 1 ] || echo "Model server was not running."
