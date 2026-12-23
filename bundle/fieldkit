@@ -268,15 +268,20 @@ run_loader() {
   else "$BUNDLE/runtime/cpu/ld-linux-x86-64.so.2" --version >/dev/null 2>&1; fi
 }
 
+bins_ready() {
+  run_loader && [ -x "$SERVER_BIN" ] && [ -x "$OPENCODE" ] || return 1
+  { [ ! -f "$RG" ] || [ -x "$RG" ]; } && { [ ! -f "$PYTHON" ] || [ -x "$PYTHON" ]; } && { [ ! -f "$BUNDLE/bin/fieldkit" ] || [ -x "$BUNDLE/bin/fieldkit" ]; }
+}
+
 check_exec() {
   if [ $OS = macos ] && [ ! -f "$SERVER_BIN" ] && [ -d "$BUNDLE/runtime/cpu" ]; then
     die "this copy of the folder was built without the programs for macOS; it runs on x86_64 Linux only"
   fi
   [ -f "$SERVER_BIN" ] && [ -f "$MODEL" ] || die "this folder is incomplete (runtime or model missing); copy it again"
-  run_loader && [ -x "$OPENCODE" ] && return 0
+  bins_ready && return 0
   # Execute bits get lost when a folder is copied through a zip file or some file managers.
-  if [ $OS = macos ]; then chmod u+x "$SERVER_BIN" "$OPENCODE" "$RG" "$PYTHON" 2>/dev/null
-  else chmod u+x "$BUNDLE"/runtime/*/ld-linux-x86-64.so.2 "$BUNDLE"/runtime/*/llama-server \
+  if [ $OS = macos ]; then chmod u+x "$BUNDLE/fieldkit" "$BUNDLE/bin/fieldkit" "$SERVER_BIN" "$OPENCODE" "$RG" "$PYTHON" 2>/dev/null
+  else chmod u+x "$BUNDLE/fieldkit" "$BUNDLE/bin/fieldkit" "$BUNDLE"/runtime/*/ld-linux-x86-64.so.2 "$BUNDLE"/runtime/*/llama-server \
                  "$OPENCODE" "$RG" "$PYTHON" 2>/dev/null; fi
   run_loader && [ -x "$OPENCODE" ] && return 0
   if [ $OS = macos ]; then
@@ -886,7 +891,11 @@ use_remote_server() {
   case $url in
     http://*)
       rest=${url#http://}; hostport=${rest%%/*}
-      HOST=${hostport%%:*}; PORT=${hostport##*:}; [ "$PORT" = "$hostport" ] && PORT=80
+      case $hostport in
+        "["*"]:"*) HOST=${hostport#\[}; HOST=${HOST%%\]:*}; PORT=${hostport##*:} ;;
+        "["*"]")   HOST=${hostport#\[}; HOST=${HOST%\]}; PORT=80 ;;
+        *)         HOST=${hostport%%:*}; PORT=${hostport##*:}; [ "$PORT" = "$hostport" ] && PORT=80 ;;
+      esac
       local props
       props=$(http_get "$HOST" "$PORT" /props "$KEY") || die "cannot reach the model server at $url"
       [ -z "${FIELDKIT_CTX:-}" ] && [[ $props =~ \"n_ctx\":([0-9]+) ]] && CTX=${BASH_REMATCH[1]} ;;
@@ -1070,11 +1079,11 @@ $mcp
     "local": {
       "name": "This machine",
       "package": "@opencode/ai/providers/openai-compatible",
-      "settings": { "baseURL": "$BASE_URL", "apiKey": "$KEY", "timeout": false, "headerTimeout": false, "chunkTimeout": false },
+      "settings": { "baseURL": $(json_str "$BASE_URL"), "apiKey": $(json_str "$KEY"), "timeout": false, "headerTimeout": false, "chunkTimeout": false },
       "compatibility": { "reasoningField": "reasoning_content" },
       "models": {
         "model": {
-          "name": "$name",
+          "name": $(json_str "$name"),
           "limit": { "context": $CTX, "output": $out },
           "capabilities": { "tools": true, "input": [$input] }
         }
@@ -1264,8 +1273,8 @@ cmd_serve() {
   warn_memory
   KEY=${FIELDKIT_API_KEY:-}
   case $SERVE_HOST in
-    127.*|localhost|::1) ;;
-    *) [ -n "$KEY" ] || { KEY=$(random_hex 24); note "API key for clients (set FIELDKIT_API_KEY to choose your own): $KEY"; } ;;
+    127.*|localhost|::1|"[::1]") ;;
+    *) [ -n "$KEY" ] || { KEY=$(random_hex 24); [ -n "$KEY" ] || KEY=k$RANDOM$RANDOM$RANDOM$RANDOM; note "API key for clients (set FIELDKIT_API_KEY to choose your own): $KEY"; } ;;
   esac
   runtime_cmd "$RUNTIME"
   note "Serving $MODEL_NAME on $(describe_accel)"
