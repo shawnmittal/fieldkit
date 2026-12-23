@@ -152,23 +152,36 @@ class KB:
     def __init__(self, name, path):
         self.name, self.path = name, path
         uri = "file:" + urllib.parse.quote(os.path.abspath(path)) + "?mode=ro"
+        self.db = None
         try:
             self.db = sqlite3.connect(uri, uri=True)
             self.meta = dict(self.db.execute("SELECT key, value FROM meta"))
         except sqlite3.OperationalError:
+            if self.db is not None:
+                self.db.close()
             # A drive that cannot be written to at all (no lock or journal files possible).
             self.db = sqlite3.connect(uri + "&immutable=1", uri=True)
             try:
                 self.meta = dict(self.db.execute("SELECT key, value FROM meta"))
             except sqlite3.DatabaseError as e:
+                self.db.close()
                 raise Problem(f"{path} is not a knowledge base ({e})")
         except sqlite3.DatabaseError as e:
+            if self.db is not None:
+                self.db.close()
             raise Problem(f"{path} is not a knowledge base ({e})")
         if self.meta.get("format") != FORMAT:
+            self.db.close()
             raise Problem(f"{path} has format {self.meta.get('format')}; this program reads format {FORMAT}")
         # (a knowledge base whose build has only just begun has neither yet, and no passages)
-        self.center = np.frombuffer(self.meta.get("center") or bytes(4 * DIM), dtype="<f4")
-        self.step = np.frombuffer(self.meta.get("step") or bytes(4 * DIM), dtype="<f4")
+        raw_center = self.meta.get("center") or bytes(4 * DIM)
+        raw_step = self.meta.get("step") or bytes(4 * DIM)
+        if not isinstance(raw_center, (bytes, bytearray)) or not isinstance(raw_step, (bytes, bytearray)) \
+                or len(raw_center) != 4 * DIM or len(raw_step) != 4 * DIM:
+            self.db.close()
+            raise Problem(f"{path} is damaged (invalid quantization parameters)")
+        self.center = np.frombuffer(raw_center, dtype="<f4")
+        self.step = np.frombuffer(raw_step, dtype="<f4")
         self.zdict = self.meta.get("zdict") or b""
         self.title = self.meta.get("title") or name
         self.docs, self.chunks = self.meta.get("articles"), self.meta.get("passages")
@@ -231,6 +244,8 @@ class KB:
             for at in range(0, len(wanted), 500):
                 rows.update(self.db.execute(f"SELECT id, v FROM fine WHERE id IN ({','.join(map(str, wanted[at:at + 500]))})"))
         if len(rows) == len(ids):
+            if any(not isinstance(b, (bytes, bytearray)) or len(b) != DIM for b in rows.values()):
+                raise Problem(f"{self.path} is damaged (fine vectors)")
             near = np.stack([np.frombuffer(rows[int(i)], dtype=np.int8) for i in ids]).astype(np.float32)
             scores = base + near @ (v * self.step)
         else:
@@ -245,11 +260,16 @@ class KB:
         return row if row and chunk_id < row[0] + row[2] else None
 
     def passages(self, body):
-        return json.loads(inflate(body, self.zdict))
+        try:
+            return json.loads(inflate(body, self.zdict))
+        except (zlib.error, ValueError, TypeError) as e:
+            raise Problem(f"{self.path} is damaged ({e})")
 
     def find(self, title):
         """The article with this title (ignoring case if need be), or None and similar titles."""
         title = " ".join(title.split())
+        if not title:
+            return None, []
         rows = self.db.execute("SELECT id, title, n, ref, body FROM doc WHERE title = ? COLLATE NOCASE LIMIT 20", (title,)).fetchall()
         for row in rows:
             if row[1] == title:
@@ -516,8 +536,9 @@ def input_files(paths):
             for root, dirs, names in os.walk(p):
                 dirs[:] = sorted(d for d in dirs if not d.startswith("."))
                 for n in sorted(names):
-                    if not n.startswith(".") and n.lower().endswith((".jsonl", ".jsonl.gz", ".md", ".markdown", ".txt")):
-                        files.append((os.path.relpath(os.path.join(root, n), p), os.path.join(root, n)))
+                    full = os.path.join(root, n)
+                    if not n.startswith(".") and n.lower().endswith((".jsonl", ".jsonl.gz", ".md", ".markdown", ".txt")) and os.path.isfile(full):
+                        files.append((os.path.relpath(full, p), full))
         elif os.path.isfile(p):
             files.append((os.path.basename(p), p))
         else:
@@ -527,28 +548,63 @@ def input_files(paths):
     return files
 
 
+def source_key(name, path):
+    """Key in `source`: relative name plus a content fingerprint, so files with the same name
+    in different folders (such as tier-0/ and tier-1/) do not look like the same file."""
+    size = os.path.getsize(path)
+    h = hashlib.sha256(f"{size}\0".encode())
+    with open(path, "rb") as f:
+        h.update(f.read(1 << 20))
+        if size > 1 << 20:
+            f.seek(max(1 << 20, size - (1 << 20)))
+            h.update(f.read(1 << 20))
+    return f"{name}\t{h.hexdigest()[:16]}"
+
+
+def read_records(path, name, done=0):
+    """(line number, record or None) for the lines of one input file after the first `done`."""
+    if not name.lower().endswith((".jsonl", ".jsonl.gz")):
+        if not done:        # (a commit can land between a text file's only record and its end mark)
+            yield 1, normalize(text_file(path, name))
+        return
+    with (gzip.open(path, "rt", encoding="utf-8") if path.lower().endswith(".gz") else open(path, encoding="utf-8")) as f:
+        for no, line in enumerate(f, 1):
+            if no <= done or not line.strip():
+                continue
+            try:
+                record = json.loads(line)
+            except ValueError as e:
+                raise Problem(f"{path}, line {no}: not JSON ({e})")
+            yield no, normalize(record) if isinstance(record, dict) else None
+
+
+def already_in(db, path, name):
+    """Is the first record of this file in the knowledge base?"""
+    for _, record in read_records(path, name):
+        if record:
+            return bool(db.execute("SELECT 1 FROM doc WHERE title = ? COLLATE NOCASE AND ref = ?", record[:2]).fetchone())
+    return True
+
+
 def records(files, db):
-    """(name, line number, record or None) for everything not read yet; line 0 = file finished."""
+    """(key, line number, record or None) for everything not read yet; line 0 = file finished."""
+    seen = set()
     for name, path in files:
-        row = db.execute("SELECT lines, complete FROM source WHERE name = ?", (name,)).fetchone()
+        key = source_key(name, path)
+        if key in seen:
+            continue
+        seen.add(key)
+        row = db.execute("SELECT lines, complete FROM source WHERE name = ?", (key,)).fetchone()
+        if not row:
+            # Knowledge bases made by Fieldkit 1.1.0 and older recorded the name alone.
+            old = db.execute("SELECT lines, complete FROM source WHERE name = ?", (name,)).fetchone()
+            if old and already_in(db, path, name):
+                key, row = name, old
         if row and row[1]:
             continue
-        if not name.lower().endswith((".jsonl", ".jsonl.gz")):
-            # A commit can land between the document and its end-of-file mark.
-            if not row or not row[0]:
-                yield name, 1, normalize(text_file(path, name))
-        else:
-            done = row[0] if row else 0
-            with (gzip.open(path, "rt", encoding="utf-8") if path.lower().endswith(".gz") else open(path, encoding="utf-8")) as f:
-                for no, line in enumerate(f, 1):
-                    if no <= done or not line.strip():
-                        continue
-                    try:
-                        record = json.loads(line)
-                    except ValueError as e:
-                        raise Problem(f"{path}, line {no}: not JSON ({e})")
-                    yield name, no, normalize(record) if isinstance(record, dict) else None
-        yield name, 0, None
+        for no, record in read_records(path, name, row[0] if row else 0):
+            yield key, no, record
+        yield key, 0, None
 
 
 def file_sha256(path):
@@ -622,6 +678,7 @@ def build(args):
         floats = open(args.keep_vectors, "ab")
         if floats.tell() < (next_id - 1) * DIM * 2:
             raise Problem(f"{args.keep_vectors} holds fewer vectors than {args.db} has passages")
+        floats.seek((next_id - 1) * DIM * 2)
         floats.truncate((next_id - 1) * DIM * 2)       # drops what an interrupted run wrote but did not commit
 
     stream = records(files, db)
@@ -714,7 +771,7 @@ def build(args):
             counts["chunks"] += len(chunks)
         for name, no in marks:
             if no:
-                db.execute("INSERT INTO source VALUES (?, ?, 0) ON CONFLICT(name) DO UPDATE SET lines = excluded.lines", (name, no))
+                db.execute("INSERT INTO source VALUES (?, ?, 0) ON CONFLICT(name) DO UPDATE SET lines = excluded.lines, complete = 0", (name, no))
             else:
                 db.execute("INSERT INTO source VALUES (?, 0, 1) ON CONFLICT(name) DO UPDATE SET complete = 1", (name,))
         now = time.time()
@@ -761,8 +818,8 @@ def build(args):
     docs_total, chunks_total = docs_before + counts["docs"], next_id - 1
     db.close()
     took = time.time() - counts["start"]
-    print(f"{'Done' if finished else 'Stopped'}: {counts['docs']:,} articles and {counts['chunks']:,} passages added in {took:.0f} s"
-          f"{f' ({counts['chunks'] / took:.1f} passages/s)' if took > 1 else ''}. "
+    rate = f" ({counts['chunks'] / took:.1f} passages/s)" if took > 1 else ""
+    print(f"{'Done' if finished else 'Stopped'}: {counts['docs']:,} articles and {counts['chunks']:,} passages added in {took:.0f} s{rate}. "
           f"The knowledge base now holds {docs_total:,} articles, {chunks_total:,} passages, {os.path.getsize(args.db) / 1e6:,.1f} MB.",
           file=sys.stderr)
     if not finished:
@@ -864,8 +921,13 @@ def serve_mcp():
             continue
         if not isinstance(msg, dict) or "method" not in msg:
             continue
-        method, mid, params = msg["method"], msg.get("id"), msg.get("params") or {}
+        method, mid, params = msg["method"], msg.get("id"), msg.get("params")
         if mid is None:           # a notification: nothing to answer
+            continue
+        if params is None:
+            params = {}
+        elif not isinstance(params, dict):
+            send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32602, "message": "invalid params"}})
             continue
         try:
             if method == "initialize":
@@ -880,7 +942,12 @@ def serve_mcp():
                 result = {"tools": tools()}
             elif method == "tools/call":
                 try:
-                    text, failed = call(params.get("name"), params.get("arguments") or {}), False
+                    arguments = params.get("arguments")
+                    if arguments is None:
+                        arguments = {}
+                    elif not isinstance(arguments, dict):
+                        raise Problem("tool arguments must be an object")
+                    text, failed = call(params.get("name"), arguments), False
                 except (Problem, sqlite3.Error, ValueError, TypeError) as e:
                     text, failed = f"The knowledge base could not be used: {e}", True
                 result = {"content": [{"type": "text", "text": text}], "isError": failed}

@@ -71,8 +71,10 @@ ids=$(FIELDKIT_MODEL= "$G" models 2>/dev/null | sed -n 's/^  \([a-z0-9][^ ]*\)  
 first=${FIELDKIT_MODEL:-$(echo "$ids" | head -1)}   # the default is listed first; FIELDKIT_MODEL must be a full id here
 second=$(echo "$ids" | grep -vxF -- "$first" | head -1)
 if [ -n "$second" ]; then
+  second_name=$(sed -n 's/^name=//p' "$B/models/$second/model.conf" 2>/dev/null)
   "$G" -m "$second" ask "Reply with exactly one word: pong" > ask2.out 2> ask2.err; ask_rc=$?
-  has "second model ($second) is the one that starts" "^Starting .*${second%%-*}" ask2.err
+  if grep -qF -- "Starting ${second_name:-$second} on " ask2.err 2>/dev/null; then pass "second model ($second) is the one that starts"
+  else flunk "second model ($second) is the one that starts"; echo "----- ask2.err"; tail -n 25 ask2.err 2>/dev/null; echo "-----"; fi
   if [ $PLUMBING = 1 ]; then
     if [ $ask_rc = 0 ] && [ -s ask2.out ]; then pass "second model: ask ran to the end (toy model, answer not checked)"; else flunk "second model: ask exit code $ask_rc"; tail -n 20 ask2.err; fi
   else
@@ -159,7 +161,10 @@ if [ -n "$kq" ]; then
   gone "servers stopped after the knowledge question"
 fi
 
-left=$(places | grep -vxF -- "${before:-/}" | grep -v -e '^/' -e '^$' -e '^fieldkit-' -e '^fieldkit-gpu-libs-' | tr '\n' ' ')
+allow=(-e '^/' -e '^$')
+[ "${BUNDLE_RO:-0}" = 1 ] && allow+=(-e "^fieldkit-$(id -u)\$")
+[ "${KEEP_SERVER:-0}" = 1 ] && allow+=(-e '^fieldkit-gpu-libs-')
+left=$(places | grep -vxF -- "${before:-/}" | grep -v "${allow[@]}" | tr '\n' ' ')
 if [ -z "$left" ]; then pass "nothing left in /tmp or the home directory"; else flunk "left behind outside the bundle: $left"; fi
 [ $fail = 0 ] && echo "RESULT ok" || echo "RESULT failed"
 exit $fail

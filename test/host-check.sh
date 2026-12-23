@@ -18,12 +18,15 @@
 # Needs bash, coreutils, grep, sed, awk; nvidia-smi for the GPU parts. Writes to the bundle's
 # state/ and to the results directory only.
 set -u
-B=$(cd "${1:?usage: host-check.sh <bundle-dir> [results-dir]}" && pwd)
-T=$(cd "$(dirname "$0")" && pwd)
+unset CDPATH
+B=$(cd "${1:?usage: host-check.sh <bundle-dir> [results-dir]}" && pwd) || exit 1
+T=$(cd "$(dirname "$0")" && pwd) || exit 1
 R=${2:-$PWD/host-check-$(date +%Y%m%d-%H%M%S)}
 mkdir -p "$R" && R=$(cd "$R" && pwd) || exit 1
 G=$B/fieldkit
 S=${FIELDKIT_STATE:-$B/state}      # where the bundle keeps its state
+SAMPLER= keeper=
+trap '[ -n "$SAMPLER" ] && kill "$SAMPLER" 2>/dev/null; [ -n "$keeper" ] && { kill "$keeper" 2>/dev/null; rm -f "$S/run/sessions/$keeper"; }' EXIT
 fail=0
 say()   { echo; echo "=== $*"; }
 pass()  { echo "PASS  $1"; }
@@ -42,7 +45,7 @@ sample_start() {
     done ) & SAMPLER=$!
 }
 sample_stop() {
-  kill $SAMPLER 2>/dev/null; wait $SAMPLER 2>/dev/null
+  kill $SAMPLER 2>/dev/null; wait $SAMPLER 2>/dev/null; SAMPLER=
   PEAK_RSS=$(sort -n "$R/.rss" | tail -1); PEAK_VRAM=$(sort -n "$R/.vram" | tail -1)
   echo "peak server memory: $(( ${PEAK_RSS:-0} / 1024 )) MiB RAM$([ $GPU = 1 ] && echo ", ${PEAK_VRAM:-0} MiB GPU")"
 }
@@ -120,7 +123,7 @@ for id in $IDS; do
     FIELDKIT_THINK=$lv timed "think=$lv" "$D/think-$lv.out" "$G" ask "$Q" && grep -q '0\.05\|five cents\|5 cents' "$D/think-$lv.out" && pass "$id think=$lv: right answer" || flunk "$id think=$lv"
     speed "$S"/logs/server-$id.log | sed -n 2p; cp "$S/logs/server-$id.log" "$D/server-think-$lv.log" 2>/dev/null
   done
-  [ -n "$keeper" ] && { kill "$keeper" 2>/dev/null; rm -f "$S/run/sessions/$keeper"; }
+  [ -n "$keeper" ] && { kill "$keeper" 2>/dev/null; rm -f "$S/run/sessions/$keeper"; keeper=; }
   "$G" stop > /dev/null 2>&1
 done
 unset FIELDKIT_MODEL

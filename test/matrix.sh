@@ -11,7 +11,8 @@
 #                allows execution, because the state has to live somewhere
 #   FIELDKIT_THREADS=N  limit CPU threads             DOCKER_RUN_OPTS="--cpus 2"  extra docker run options
 set -u
-cd "$(dirname "$0")/.."
+unset CDPATH
+cd "$(dirname "$0")/.." || exit 1
 DOCKER=${DOCKER:-docker}
 BUNDLE=$(cd "${1:-dist/fieldkit-test}" && pwd) || exit 1
 [ -x "$BUNDLE/fieldkit" ] || { echo "No launcher in $BUNDLE" >&2; exit 1; }
@@ -19,6 +20,7 @@ shift || true
 IMAGES=("$@")
 [ ${#IMAGES[@]} -gt 0 ] || IMAGES=(rockylinux:8 rockylinux:9 ubuntu:20.04 ubuntu:24.04 debian:12 opensuse/leap:15.6 fedora:43)
 WORK=$(mktemp -d) || exit 1
+trap 'rm -rf "$BUNDLE/state" "$WORK"' EXIT
 RO= TMPFS=/tmp:noexec
 [ "${BUNDLE_RO:-0}" = 1 ] && RO=:ro TMPFS=/tmp:exec
 rc=0

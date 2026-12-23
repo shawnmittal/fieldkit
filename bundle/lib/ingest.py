@@ -10,6 +10,7 @@ Run by the fieldkit launcher with the bundled Python; not meant to be started by
 
 import argparse
 import base64
+import codecs
 import datetime
 import hashlib
 import io
@@ -204,21 +205,29 @@ def convert_office(path):
 
 def read_text(path):
     """Decode a text file, or return None if it does not look like text."""
-    with open(path, "rb") as handle:
-        data = handle.read()
-    if data.startswith((b"\xff\xfe", b"\xfe\xff")):
-        try:
-            return data.decode("utf-16")
-        except UnicodeDecodeError:
-            return None
-    if b"\x00" in data[:65536]:
+    if not os.path.isfile(path):
         return None
+    with open(path, "rb") as handle:
+        sample = handle.read(65536)
+        if sample.startswith((b"\xff\xfe", b"\xfe\xff")):
+            data = sample + handle.read()
+            try:
+                return data.decode("utf-16")
+            except UnicodeDecodeError:
+                return None
+        if b"\x00" in sample:
+            return None
+        printable = sum(1 for byte in sample if byte >= 32 or byte in (9, 10, 13))
+        try:
+            codecs.getincrementaldecoder("utf-8")().decode(sample, final=len(sample) < 65536)
+        except UnicodeDecodeError:
+            if sample and printable / len(sample) < 0.95:
+                return None
+        data = sample if len(sample) < 65536 else sample + handle.read()
     try:
         return data.decode("utf-8-sig")
     except UnicodeDecodeError:
         pass
-    sample = data[:65536]
-    printable = sum(1 for byte in sample if byte >= 32 or byte in (9, 10, 13))
     if sample and printable / len(sample) < 0.95:
         return None
     return data.decode("cp1252", "replace")
@@ -291,6 +300,10 @@ def add_one(source, rel, docs, vision, force):
     ext = os.path.splitext(source)[1].lower()
     target = os.path.join(docs, rel)
 
+    if os.path.islink(source) and not os.path.exists(source):
+        return "failed", "broken symbolic link"
+    if not os.path.isfile(source):
+        return "skipped", "not a regular file"
     if rel == "INDEX.md" or (ext == ".md" and read_header(source) is not None):
         return "quiet", ""  # our own output, met while walking docs/
     if ext in LEGACY:
@@ -314,7 +327,7 @@ def add_one(source, rel, docs, vision, force):
         words = len(body.split())
         if words == 0:
             return "failed", "no text could be extracted"
-        name = os.path.basename(source)
+        name = os.path.basename(source).replace('"', "'").replace("\n", " ").replace("\r", " ")
         facts_text = "".join(f' {key}="{value}"' for key, value in facts.items())
         pages = f" ({facts['pages']} pages)" if facts.get("pages", 0) > 1 else ""
         how = ' Page numbers of the original are marked "## Page N".' if "pages" in facts else ""
@@ -337,10 +350,10 @@ def add_one(source, rel, docs, vision, force):
     text = read_text(source)
     if text is None:
         return "skipped", "not a format fieldkit add can read (PDF, Word, PowerPoint, Excel, HTML, EPUB, images, text)"
-    if os.path.abspath(source) == os.path.abspath(target):
+    if os.path.abspath(source) == os.path.abspath(target) or (os.path.exists(target) and os.path.samefile(source, target)):
         return "current", "already in docs/"
     os.makedirs(os.path.dirname(target), exist_ok=True)
-    if os.path.exists(target):
+    if os.path.exists(target) and not os.path.islink(target):
         with open(target, encoding="utf-8", errors="replace") as handle:
             if handle.read() == text and not force:
                 return "current", "already added, unchanged"

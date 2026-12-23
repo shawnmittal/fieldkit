@@ -11,12 +11,14 @@
 # stand-ins that start the Linux ones; uname, sysctl, vm_stat, sw_vers and "stat -f" answer
 # as a Mac would; setsid is hidden; bash is 3.2. Then the usual in-container.sh.
 set -euo pipefail
+unset CDPATH
 cd "$(dirname "$0")/.."
 SRC=$(cd "${1:-dist/fieldkit-tiny}" && pwd)
 IMAGE=${2:-debian:12}
 SIM=$PWD/work/macos-sim
 [ -f "$SRC/runtime/metal/llama-server" ] || { echo "$SRC has no programs for macOS (built with MACOS=0?)" >&2; exit 1; }
 rm -rf "$SIM" && mkdir -p "$SIM/stubs"
+trap 'rm -rf "$SIM"' EXIT
 cp -al "$SRC" "$SIM/bundle" && rm -rf "$SIM/bundle/state"
 
 stand_in() {  # stand_in FILE SHELL-TEXT: replace a macOS program of the copy
