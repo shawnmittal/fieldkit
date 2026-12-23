@@ -16,9 +16,9 @@ import io
 import json
 import os
 import re
-import shutil
 import subprocess
 import sys
+import tempfile
 import urllib.error
 import urllib.request
 
@@ -267,6 +267,19 @@ def gather(arguments, docs):
     return found
 
 
+def write_document(target, text):
+    # A failed write must leave the previous document intact. Never follow a
+    # pre-existing output or .part symlink, or share a temporary file across adds.
+    f = tempfile.NamedTemporaryFile(dir=os.path.dirname(target), mode="w", encoding="utf-8", delete=False)
+    try:
+        with f:
+            f.write(text)
+        os.replace(f.name, target)
+    except BaseException:
+        os.unlink(f.name)
+        raise
+
+
 def add_one(source, rel, docs, vision, force):
     """Convert one file. Returns (status, detail) where status is added|current|skipped|failed."""
     ext = os.path.splitext(source)[1].lower()
@@ -292,6 +305,9 @@ def add_one(source, rel, docs, vision, force):
             body, facts = convert_image(source, vision)
         else:
             body, facts = convert_office(source)
+        words = len(body.split())
+        if words == 0:
+            return "failed", "no text could be extracted"
         name = os.path.basename(source)
         facts_text = "".join(f' {key}="{value}"' for key, value in facts.items())
         pages = f" ({facts['pages']} pages)" if facts.get("pages", 0) > 1 else ""
@@ -302,18 +318,13 @@ def add_one(source, rel, docs, vision, force):
             f"# {name}\n\nText of the document {name}{pages}, converted by fieldkit add.{how}\n\n"
         )
         os.makedirs(os.path.dirname(target), exist_ok=True)
-        with open(target + ".part", "w", encoding="utf-8") as handle:
-            handle.write(header + body + "\n")
-        os.replace(target + ".part", target)
-        words = len(body.split())
+        write_document(target, header + body + "\n")
         detail = f"{facts['pages']} page{'s' if facts['pages'] != 1 else ''}, " if "pages" in facts else ""
         detail += f"{words:,} words"
         if facts.get("transcribed") and ext == ".pdf":
             detail += f", {facts['transcribed']} scanned page{'s' if facts['transcribed'] != 1 else ''} read by the model"
         if facts.get("untranscribed"):
             detail += f", {facts['untranscribed']} NOT transcribed"
-        if words == 0:
-            return "failed", "no text could be extracted"
         return "added", detail
 
     # Everything else is kept as it is, if it is text.
@@ -327,8 +338,7 @@ def add_one(source, rel, docs, vision, force):
         with open(target, encoding="utf-8", errors="replace") as handle:
             if handle.read() == text and not force:
                 return "current", "already added, unchanged"
-    with open(target, "w", encoding="utf-8") as handle:
-        handle.write(text)
+    write_document(target, text)
     return "added", f"{len(text.split()):,} words, copied as text"
 
 
@@ -368,8 +378,7 @@ def write_index(docs):
         "| --- | --- | --- | --- |",
     ]
     lines += [f"| {rel} | {pages} | {words} | {start} |" for rel, pages, words, start in rows]
-    with open(os.path.join(docs, "INDEX.md"), "w", encoding="utf-8") as handle:
-        handle.write("\n".join(lines) + "\n")
+    write_document(os.path.join(docs, "INDEX.md"), "\n".join(lines) + "\n")
     return len(rows)
 
 
