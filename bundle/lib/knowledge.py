@@ -533,10 +533,12 @@ def records(files, db):
         if row and row[1]:
             continue
         if not name.lower().endswith((".jsonl", ".jsonl.gz")):
-            yield name, 1, normalize(text_file(path, name))
+            # A commit can land between the document and its end-of-file mark.
+            if not row or not row[0]:
+                yield name, 1, normalize(text_file(path, name))
         else:
             done = row[0] if row else 0
-            with (gzip.open(path, "rt", encoding="utf-8") if path.endswith(".gz") else open(path, encoding="utf-8")) as f:
+            with (gzip.open(path, "rt", encoding="utf-8") if path.lower().endswith(".gz") else open(path, encoding="utf-8")) as f:
                 for no, line in enumerate(f, 1):
                     if no <= done or not line.strip():
                         continue
