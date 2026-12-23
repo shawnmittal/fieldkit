@@ -1,4 +1,8 @@
-# Fieldkit
+<p align="center"><img src="docs/logo.svg" alt="" width="140"></p>
+
+<h1 align="center">Fieldkit</h1>
+
+<p align="center">Local language models, a terminal assistant and an offline Wikipedia, in one folder.</p>
 
 Builds one folder that runs language models offline with a terminal assistant: on any x86_64
 Linux host, bare metal or VM, with an NVIDIA GPU (H100, H200, B200, B300, or a 24 GB card
@@ -19,6 +23,12 @@ recommends there.
 | Documents | `fieldkit add`: markitdown + pypdfium2 on a bundled CPython; scans and images go through the model's vision |
 | Grounding | A knowledge base in one SQLite file (`knowledge/*.db`): passages with EmbeddingGemma 2 vectors, searched by the model through two tools and by people with `fieldkit search`. Shipped content: the 96,060 most-read articles of English Wikipedia (snapshot of 2026-05-13), 2.0 million passages, 2.6 GB |
 | Size | 54.2 GB with four models, the knowledge base and the programs for both systems; fits a 64 GB drive (exFAT, ext4 or NTFS; not FAT32). The two large models alone: 40.9 GB |
+
+## Architecture
+
+![Fieldkit architecture: a build machine assembles one folder from pinned upstream files; on an offline host the launcher starts OpenCode and llama-server, which use converted documents and a SQLite knowledge base](docs/architecture.svg)
+
+More on the design, what has been tested and what has not: [DESIGN.md](DESIGN.md).
 
 ## Build
 
@@ -227,4 +237,10 @@ passages with their article titles, and answers from them. The pieces:
   whatever the slot count), so embedding all of English Wikipedia, some 30 million passages,
   would take several builders side by side. The shipped knowledge base is the most-read tier.
 
-The earlier Kubernetes/Zarf variant of this (web UI, AnythingLLM) is parked in `../gemma-zarf`.
+## License
+
+The code in this repository is under the [MIT License](LICENSE). A built folder also contains
+third-party software, model weights and knowledge-base text, each under its own licence
+(llama.cpp, OpenCode, CPython, NVIDIA CUDA runtime libraries, the models, Wikipedia under
+CC BY-SA 4.0). The build writes them to `licenses/` in the folder; see
+[licenses.txt.in](licenses.txt.in). Check them before you pass a built folder on.

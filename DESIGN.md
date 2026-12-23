@@ -1,42 +1,24 @@
-# Fieldkit: design and handoff (2026-12-10)
+# Fieldkit: design and status
 
-Read this first, then README.md (developer view) and bundle/README.txt (end-user manual).
+Background for contributors. See also README.md (developer view) and bundle/README.txt
+(end-user manual).
 
 ## What this is
 One folder that runs language models offline, with a terminal assistant, on any x86_64 Linux
 host (bare metal or VM) and on Macs with Apple silicon, without installing anything, without
 root, without network.
 
-Requirements as given by the owner:
-- Self-contained application for a bare-metal or VM host; must NOT install on the host.
-- CLI front end (OpenCode was chosen), not a web UI.
-- Gemma 4 26B-A4B, quantized (QAT q4_0); later "add the new Inkling model" = Inkling 2 Mini.
-- Must run on NVIDIA H100, H200, B200, B300 GPUs and on CPU.
+Requirements:
+- Self-contained application for a bare-metal or VM host; nothing is installed on the host.
+- CLI front end (OpenCode), not a web UI.
+- Must run on NVIDIA H100, H200, B200 and B300 GPUs, a 24 GB card such as the RTX 3090, the
+  CPU, and Macs with Apple silicon.
 - Documents can be given to the model as context.
-- (2026-12-11) Grounding: "coupled to a pre vectorized SQLite db", embedding model
-  EmbeddingGemma 2, initial content English Wikipedia, "only the top tier".
-- (2026-12-11) Renamed from "Gemma Portable" to Fieldkit: it serves more than one model.
-- (2026-12-11) "Add B300, RTX 3090 and Apple silicon support", then: "have the user preselect
-  models to use and just provide recommendations. That simplifies the logic." So: a catalogue
-  of models of several sizes, chosen at build time and by the user at run time; the launcher
-  says how each fits the machine and recommends one, and never switches by itself.
-- (Originally: fit a 64 GB USB drive. The folder is 54.2 GB with four models, the knowledge
-  base and the macOS programs; 37.3 GB at the 2026-12-10 handoff.)
-An earlier Kubernetes/Zarf + AnythingLLM variant was dropped; do not revive it unless asked.
-
-## What is on this drive
-(The copy made on 2026-12-10: before the knowledge base existed, and under the project's first
-name, "Gemma Portable", with the command `gemma` and settings `GEMMA_...`. It was renamed
-Fieldkit on 2026-12-11 because it serves more than one model. A drive written after that
-carries the 54.2 GB folder `fieldkit/` with `knowledge/` and the macOS programs in it.)
-- `gemma-portable/`       the deliverable (two models, 37.3 GB, 6,084 files). Run `gemma-portable/gemma`.
-- `gemma-portable-src/`   this repository's working tree (source, tests, this document), plus
-                          `cache/` (pinned tools, 247 MB) and `test-results/`.
-- `gemma-portable-src.tar.gz`  the same tree with file permissions and git history intact.
-  The drive is exFAT, which drops execute bits and symlinks: work from the tarball
-  (`tar xzf` onto a Linux filesystem), not from the loose copy.
-Git state: one commit (`d149b0e`, Gemma only). Everything after it (Inkling, multi-model
-launcher, host-check, AWS scripts, this file) is UNCOMMITTED in the working tree. No remote.
+- Grounding in a pre-vectorized SQLite knowledge base (EmbeddingGemma 2), starting with the
+  most-read part of English Wikipedia.
+- The user picks the model; the launcher says how each fits the machine and recommends one,
+  and never switches by itself.
+- The deliverable fits a 64 GB USB drive.
 
 ## Architecture (bundle/)
 - `fieldkit`  one bash launcher (bash builtins + coreutils only; health checks via /dev/tcp).
@@ -100,9 +82,8 @@ launcher, host-check, AWS scripts, this file) is UNCOMMITTED in the working tree
 - Content shipped: `knowledge/wikipedia.db`, 2.64 GB: English Wikipedia, snapshot of 2026-05-13
   (`wikimedia/structured-wikipedia`, CC BY-SA 4.0), top tier only = the 100,000 most-read
   subjects by QRank: 96,060 articles, 2,002,047 passages. Embedded on 2026-12-11 on one RTX
-  3090 Ti in 4.1 hours (135 passages a second). sha256 `ec22dde8cede…c920`. It is in
-  `work/knowledge/release/` on the build machine and is NOT on the USB copy of 2026-12-10;
-  rebuilding it needs the 37 GB snapshot (kb/README.md) and a GPU for some hours. Further
+  3090 Ti in 4.1 hours (135 passages a second). sha256 `ec22dde8cede…c920`. It is not in
+  this repository; building it needs the 37 GB snapshot (kb/README.md) and a GPU for some hours. Further
   tiers can be added to the same file later with the same command.
 - `fieldkit kb build NAME FILE...` (in the bundle, works offline) makes or extends a knowledge
   base from .jsonl/.md/.txt; resumable. `kb/wikipedia.py` (build-time, needs pyarrow) turns the
@@ -113,10 +94,8 @@ launcher, host-check, AWS scripts, this file) is UNCOMMITTED in the working tree
 ## Build (needs Docker, curl; network unless caches are present)
 `scripts/build.sh [release|test|tiny]` -> `dist/fieldkit[-test|-tiny]`. Everything is
 pinned (versions.env, models/models.tsv, python.lock, python-macos.lock). `MODELS="id ..."`
-chooses the models, `MACOS=0` leaves the macOS programs out. `cache/` on this drive holds the
-tools; the model files are NOT in the source copy (33 GB): they are the `model.gguf` /
-`mmproj.gguf` files inside the deliverable, and `MODEL_CACHE=/path` points the build at a
-model cache (see scripts/fetch-models.sh for the layout it expects). `tiny` builds two toy
+chooses the models, `MACOS=0` leaves the macOS programs out. Model files are downloaded on the
+first build; `MODEL_CACHE=/path` reuses an existing cache (see scripts/fetch-models.sh). `tiny` builds two toy
 models (Qwen2.5 0.5B, SmolLM2 360M) to test plumbing on a small machine.
 Adding a model = rows in models/models.tsv + models/<id>.conf + a build-profile entry.
 Knowledge bases are NOT built by build.sh (hours of GPU time): it copies
@@ -137,7 +116,7 @@ Knowledge bases are NOT built by build.sh (hours of GPU time): it copies
   continued on the other model, nothing left behind. Ends with `HOST RESULT ok|failed`.
   `FIELDKIT_ACCEL=cpu` forces CPU; `MODELS="id"` limits it.
 - `test/aws/`  launch helpers used for the cloud runs (env.sh, sg.sh, launch.sh, gpu-try.sh,
-  gpu-run.sh). They need an AWS profile; nothing in them is needed at the lab.
+  gpu-run.sh). They need AWS credentials; nothing in them is needed to build or use Fieldkit.
 
 ## Test status
 Passed:
@@ -152,8 +131,7 @@ Passed:
   (cuda13, RTX 3090 Ti). On the full Wikipedia file: recall against exact search 97 % (top 1)
   and 99 % (top 5, top 10), the exact best passage always in the five returned; scan 0.03-0.15 s.
 - 2026-12-10, FIRST RUN OF THE REAL MODELS, CPU only: AWS c7i.8xlarge (Xeon 8488C, 32 threads,
-  61 GiB RAM), Rocky Linux 10.3, SELinux enforcing, outbound network cut. Log and details:
-  `test-results/cpu-rocky10/` (host-check-cpu.log).
+  61 GiB RAM), Rocky Linux 10.3, SELinux enforcing, outbound network cut.
   - verify ok; doctor Ready; every document check passed for both models, including scanned
     PDF and image read by vision and the answer taken from a document; nothing left behind.
   - Gemma 4 26B: first answer 31 s including load; bat-and-ball right with thinking off
@@ -170,10 +148,9 @@ Passed:
     loads the other model briefly, so this is NOT yet a per-model figure. Both models loaded
     at once: 52.3 GiB resident peak, both answered.
   - A conversation started on Gemma was continued on Inkling (`-m inkling -c`): passed.
-  - Whole run: HOST RESULT ok. (The copy of this file and of the log on the USB drive was
-    taken a few minutes before the run ended and says it was cut short; it was not.)
+  - Whole run: HOST RESULT ok.
 - 2026-12-11, REAL MODELS ON A GPU: RTX 3090 Ti (24 GB), driver 595.71, CUDA 13 runtime, Rocky
-  9.7, SELinux enforcing. Logs: `work/airig-results/3090ti/`.
+  9.7, SELinux enforcing.
   - Gemma 4 26B-A4B, full context (2 x 131,072): every check of host-check passed (documents,
     scanned PDF and image by vision, answer from a document, knowledge base searched as a tool
     and answered from, reasoning off/on). Reads at 2,300-3,700 tokens/s, writes at 110-164
@@ -195,11 +172,11 @@ NOT tested (open work):
    16 GB Mac) and look first at `fieldkit doctor` and `fieldkit models`.
 1. Any H100 / H200 / B200 / B300. AWS had no capacity for H200 (p5en/p5e) or H100 (p5.4xlarge)
    in any region tried on 2026-12-10, and the account's spot limit refused spot requests.
-   On the lab GPU host run:  `bash test/host-check.sh /path/to/fieldkit /tmp/results`
+   On such a host run:  `bash test/host-check.sh /path/to/fieldkit /tmp/results`
    and read the "on the GPU with the cudaNN runtime" sections and the GPU memory peaks.
 2. GPU memory figures are now measured (README.md "Models"). The RAM figures for the CPU
    (file size plus 3 GB) are still estimates; 32 GB for Inkling looks tight.
-3. FIPS-mode and STIG hosts. The runtimes carry Ubuntu's OpenSSL, which may react to kernel
+3. Hardened (FIPS-mode) hosts. The runtimes carry Ubuntu's OpenSSL, which may react to kernel
    FIPS mode; fapolicyd blocks unknown binaries until an administrator allows the folder;
    noexec mounts block running from the drive (`fieldkit doctor` reports it).
 4. RHEL/Rocky 8 cannot mount exFAT: copy the folder off the drive on another machine, or
@@ -217,9 +194,8 @@ x86_64 Linux and Apple-silicon macOS only. Single user by design (two slots, loc
 found by keyword search unless they are put into a knowledge base (`fieldkit kb build mydocs docs/`).
 Inkling 2 Small (594B) cannot fit. Old .doc/.ppt/.rtf are not converted.
 
-## Working rules learned the hard way
+## Working rules
 - Never edit a script while a background job is running it; never rebuild a dist/ folder a
   test or copy is reading.
-- After changing anything under bundle/: rebuild, `fieldkit verify`, re-sync the deliverable.
-  The launcher on the drive is identical in source and deliverable.
+- After changing anything under bundle/: rebuild and run `fieldkit verify`.
 - Do not run the real models on a small shared machine; use the tiny profile there.

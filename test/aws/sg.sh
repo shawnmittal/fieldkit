@@ -5,7 +5,7 @@
 #   sg.sh setup    ssh in from this machine's public address; all traffic out (set-up only)
 set -euo pipefail
 . "$(dirname "$0")/env.sh"
-kind=${1:?usage: sg.sh airgap|setup}; name=claude-gemma-$kind; vpc=$(default_vpc)
+kind=${1:?usage: sg.sh airgap|setup}; name=fieldkit-test-$kind; vpc=$(default_vpc)
 id=$(aws ec2 describe-security-groups --filters "Name=group-name,Values=$name" "Name=vpc-id,Values=$vpc" --query 'SecurityGroups[0].GroupId' --output text)
 if [ "$id" = None ]; then
   id=$(aws ec2 create-security-group --group-name "$name" --description "fieldkit tests ($kind)" --vpc-id "$vpc" \
