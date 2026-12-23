@@ -24,7 +24,7 @@ set -u
 if [ -z "${BASH_VERSION:-}" ]; then echo "fieldkit: run this with bash: bash fieldkit" >&2; exit 1; fi
 
 note() { printf '%s\n' "$*" >&2; }
-die()  { [ "${GPU_LIBS_MINE:-}" = 1 ] && drop_gpu_libs; printf 'fieldkit: %s\n' "$*" >&2; exit 1; }
+die()  { [ "${GPU_LIBS_MINE:-}" = 1 ] && drop_gpu_libs; [ "${LOCK_MINE:-0}" = 1 ] && unlock; printf 'fieldkit: %s\n' "$*" >&2; exit 1; }
 
 self=${BASH_SOURCE[0]}
 while [ -L "$self" ]; do
@@ -387,7 +387,9 @@ port_free() { ! (exec 2>/dev/null; exec 9<>"/dev/tcp/127.0.0.1/$1") ; }
 
 random_hex() { od -An -N"$1" -tx1 /dev/urandom 2>/dev/null | tr -d ' \n'; }
 
+LOCK_MINE=0
 lock() {
+  [ "$LOCK_MINE" = 1 ] && return 0
   local tries=0 holder
   until mkdir "$RUN/lock" 2>/dev/null; do
     holder=$(cat "$RUN/lock/pid" 2>/dev/null)
@@ -397,8 +399,9 @@ lock() {
     sleep 0.2
   done
   echo $$ > "$RUN/lock/pid"
+  LOCK_MINE=1
 }
-unlock() { rm -rf "$RUN/lock"; }
+unlock() { [ "$LOCK_MINE" = 1 ] || return 0; rm -rf "$RUN/lock"; LOCK_MINE=0; }
 
 server_get() {  # value of a key in the server file
   local k v
@@ -883,6 +886,7 @@ use_remote_server() {
 
 session_end() {
   local f p live=0 mine=0
+  [ "${GPU_LIBS_MINE:-}" = 1 ] && drop_gpu_libs
   lock
   rm -f "$RUN/sessions/$SESSION_PID"
   for f in "$RUN/sessions"/*; do
@@ -1279,6 +1283,9 @@ cmd_models() {
   local id first=1 rec fit how
   pick_state
   GPU_LIBS_TAG=models-$$
+  trap '[ "${GPU_LIBS_MINE:-}" = 1 ] && drop_gpu_libs' EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM HUP
   probe_accel 2>/dev/null
   rec=$(recommend)
   echo "Models in this folder, and how each would run here: on the $(describe_accel)"
@@ -1340,6 +1347,9 @@ cmd_status() {
 cmd_stop() {
   pick_state
   local f any=0
+  trap 'unlock' EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM HUP
   lock
   for f in "$RUN"/server-*; do
     [ -e "$f" ] || continue
@@ -1373,6 +1383,9 @@ cmd_doctor() {
   if [ $ok = 1 ]; then
     pick_state
     GPU_LIBS_TAG=doctor-$$
+    trap '[ "${GPU_LIBS_MINE:-}" = 1 ] && drop_gpu_libs' EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM HUP
     echo "  state        $STATE$( [ $STATE_EPHEMERAL = 1 ] && echo '  (temporary: this folder is read-only)')"
     if [ $OS = macos ]; then
       gpus=$(list_gpus metal)
