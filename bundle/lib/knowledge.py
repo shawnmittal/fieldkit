@@ -46,6 +46,7 @@ import signal
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import textwrap
 import time
 import urllib.error
@@ -801,15 +802,14 @@ def refit(path, vectors):
 def compact(path):
     """Rewrites the file table by table, so that the vectors lie together: the first search
     after a start then reads one stretch of the drive instead of the whole file."""
-    tmp = path + ".compact"
-    if os.path.exists(tmp):
-        os.remove(tmp)
-    db = sqlite3.connect(path)
-    try:
-        db.execute("VACUUM INTO ?", (tmp,))
-    finally:
-        db.close()
-    os.replace(tmp, path)
+    with tempfile.TemporaryDirectory(dir=os.path.dirname(os.path.abspath(path))) as work:
+        tmp = os.path.join(work, "compact.db")
+        db = sqlite3.connect(path)
+        try:
+            db.execute("VACUUM INTO ?", (tmp,))
+        finally:
+            db.close()
+        os.replace(tmp, path)
 
 
 # ------------------------------------------------------------------------------ MCP
