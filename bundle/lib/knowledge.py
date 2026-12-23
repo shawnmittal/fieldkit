@@ -515,8 +515,9 @@ def input_files(paths):
             for root, dirs, names in os.walk(p):
                 dirs[:] = sorted(d for d in dirs if not d.startswith("."))
                 for n in sorted(names):
-                    if not n.startswith(".") and n.lower().endswith((".jsonl", ".jsonl.gz", ".md", ".markdown", ".txt")):
-                        files.append((os.path.relpath(os.path.join(root, n), p), os.path.join(root, n)))
+                    full = os.path.join(root, n)
+                    if not n.startswith(".") and n.lower().endswith((".jsonl", ".jsonl.gz", ".md", ".markdown", ".txt")) and os.path.isfile(full):
+                        files.append((os.path.relpath(full, p), full))
         elif os.path.isfile(p):
             files.append((os.path.basename(p), p))
         else:
@@ -526,14 +527,32 @@ def input_files(paths):
     return files
 
 
+def source_key(name, path):
+    """Key in `source`: relative name plus a content fingerprint, so files with the same name
+    in different folders (such as tier-0/ and tier-1/) do not look like the same file."""
+    size = os.path.getsize(path)
+    h = hashlib.sha256(f"{size}\0".encode())
+    with open(path, "rb") as f:
+        h.update(f.read(1 << 20))
+        if size > 1 << 20:
+            f.seek(max(1 << 20, size - (1 << 20)))
+            h.update(f.read(1 << 20))
+    return f"{name}\t{h.hexdigest()[:16]}"
+
+
 def records(files, db):
-    """(name, line number, record or None) for everything not read yet; line 0 = file finished."""
+    """(key, line number, record or None) for everything not read yet; line 0 = file finished."""
+    seen = set()
     for name, path in files:
-        row = db.execute("SELECT lines, complete FROM source WHERE name = ?", (name,)).fetchone()
+        key = source_key(name, path)
+        if key in seen:
+            continue
+        seen.add(key)
+        row = db.execute("SELECT lines, complete FROM source WHERE name = ?", (key,)).fetchone()
         if row and row[1]:
             continue
         if not name.lower().endswith((".jsonl", ".jsonl.gz")):
-            yield name, 1, normalize(text_file(path, name))
+            yield key, 1, normalize(text_file(path, name))
         else:
             done = row[0] if row else 0
             with (gzip.open(path, "rt", encoding="utf-8") if path.endswith(".gz") else open(path, encoding="utf-8")) as f:
@@ -544,8 +563,8 @@ def records(files, db):
                         record = json.loads(line)
                     except ValueError as e:
                         raise Problem(f"{path}, line {no}: not JSON ({e})")
-                    yield name, no, normalize(record) if isinstance(record, dict) else None
-        yield name, 0, None
+                    yield key, no, normalize(record) if isinstance(record, dict) else None
+        yield key, 0, None
 
 
 def file_sha256(path):
@@ -706,7 +725,7 @@ def build(args):
             counts["chunks"] += len(chunks)
         for name, no in marks:
             if no:
-                db.execute("INSERT INTO source VALUES (?, ?, 0) ON CONFLICT(name) DO UPDATE SET lines = excluded.lines", (name, no))
+                db.execute("INSERT INTO source VALUES (?, ?, 0) ON CONFLICT(name) DO UPDATE SET lines = excluded.lines, complete = 0", (name, no))
             else:
                 db.execute("INSERT INTO source VALUES (?, 0, 1) ON CONFLICT(name) DO UPDATE SET complete = 1", (name,))
         now = time.time()
