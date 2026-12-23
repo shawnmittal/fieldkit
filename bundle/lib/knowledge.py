@@ -151,23 +151,36 @@ class KB:
     def __init__(self, name, path):
         self.name, self.path = name, path
         uri = "file:" + urllib.parse.quote(os.path.abspath(path)) + "?mode=ro"
+        self.db = None
         try:
             self.db = sqlite3.connect(uri, uri=True)
             self.meta = dict(self.db.execute("SELECT key, value FROM meta"))
         except sqlite3.OperationalError:
+            if self.db is not None:
+                self.db.close()
             # A drive that cannot be written to at all (no lock or journal files possible).
             self.db = sqlite3.connect(uri + "&immutable=1", uri=True)
             try:
                 self.meta = dict(self.db.execute("SELECT key, value FROM meta"))
             except sqlite3.DatabaseError as e:
+                self.db.close()
                 raise Problem(f"{path} is not a knowledge base ({e})")
         except sqlite3.DatabaseError as e:
+            if self.db is not None:
+                self.db.close()
             raise Problem(f"{path} is not a knowledge base ({e})")
         if self.meta.get("format") != FORMAT:
+            self.db.close()
             raise Problem(f"{path} has format {self.meta.get('format')}; this program reads format {FORMAT}")
         # (a knowledge base whose build has only just begun has neither yet, and no passages)
-        self.center = np.frombuffer(self.meta.get("center") or bytes(4 * DIM), dtype="<f4")
-        self.step = np.frombuffer(self.meta.get("step") or bytes(4 * DIM), dtype="<f4")
+        raw_center = self.meta.get("center") or bytes(4 * DIM)
+        raw_step = self.meta.get("step") or bytes(4 * DIM)
+        if not isinstance(raw_center, (bytes, bytearray)) or not isinstance(raw_step, (bytes, bytearray)) \
+                or len(raw_center) != 4 * DIM or len(raw_step) != 4 * DIM:
+            self.db.close()
+            raise Problem(f"{path} is damaged (invalid quantization parameters)")
+        self.center = np.frombuffer(raw_center, dtype="<f4")
+        self.step = np.frombuffer(raw_step, dtype="<f4")
         self.zdict = self.meta.get("zdict") or b""
         self.title = self.meta.get("title") or name
         self.docs, self.chunks = self.meta.get("articles"), self.meta.get("passages")
@@ -230,6 +243,8 @@ class KB:
             for at in range(0, len(wanted), 500):
                 rows.update(self.db.execute(f"SELECT id, v FROM fine WHERE id IN ({','.join(map(str, wanted[at:at + 500]))})"))
         if len(rows) == len(ids):
+            if any(not isinstance(b, (bytes, bytearray)) or len(b) != DIM for b in rows.values()):
+                raise Problem(f"{self.path} is damaged (fine vectors)")
             near = np.stack([np.frombuffer(rows[int(i)], dtype=np.int8) for i in ids]).astype(np.float32)
             scores = base + near @ (v * self.step)
         else:
@@ -244,11 +259,16 @@ class KB:
         return row if row and chunk_id < row[0] + row[2] else None
 
     def passages(self, body):
-        return json.loads(inflate(body, self.zdict))
+        try:
+            return json.loads(inflate(body, self.zdict))
+        except (zlib.error, ValueError, TypeError) as e:
+            raise Problem(f"{self.path} is damaged ({e})")
 
     def find(self, title):
         """The article with this title (ignoring case if need be), or None and similar titles."""
         title = " ".join(title.split())
+        if not title:
+            return None, []
         rows = self.db.execute("SELECT id, title, n, ref, body FROM doc WHERE title = ? COLLATE NOCASE LIMIT 20", (title,)).fetchall()
         for row in rows:
             if row[1] == title:
@@ -633,6 +653,7 @@ def build(args):
         floats = open(args.keep_vectors, "ab")
         if floats.tell() < (next_id - 1) * DIM * 2:
             raise Problem(f"{args.keep_vectors} holds fewer vectors than {args.db} has passages")
+        floats.seek((next_id - 1) * DIM * 2)
         floats.truncate((next_id - 1) * DIM * 2)       # drops what an interrupted run wrote but did not commit
 
     stream = records(files, db)
@@ -772,8 +793,8 @@ def build(args):
     docs_total, chunks_total = docs_before + counts["docs"], next_id - 1
     db.close()
     took = time.time() - counts["start"]
-    print(f"{'Done' if finished else 'Stopped'}: {counts['docs']:,} articles and {counts['chunks']:,} passages added in {took:.0f} s"
-          f"{f' ({counts['chunks'] / took:.1f} passages/s)' if took > 1 else ''}. "
+    rate = f" ({counts['chunks'] / took:.1f} passages/s)" if took > 1 else ""
+    print(f"{'Done' if finished else 'Stopped'}: {counts['docs']:,} articles and {counts['chunks']:,} passages added in {took:.0f} s{rate}. "
           f"The knowledge base now holds {docs_total:,} articles, {chunks_total:,} passages, {os.path.getsize(args.db) / 1e6:,.1f} MB.",
           file=sys.stderr)
     if not finished:
@@ -819,6 +840,10 @@ def compact(path):
     db = sqlite3.connect(path)
     try:
         db.execute("VACUUM INTO ?", (tmp,))
+    except BaseException:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+        raise
     finally:
         db.close()
     os.replace(tmp, path)
@@ -876,8 +901,13 @@ def serve_mcp():
             continue
         if not isinstance(msg, dict) or "method" not in msg:
             continue
-        method, mid, params = msg["method"], msg.get("id"), msg.get("params") or {}
+        method, mid, params = msg["method"], msg.get("id"), msg.get("params")
         if mid is None:           # a notification: nothing to answer
+            continue
+        if params is None:
+            params = {}
+        elif not isinstance(params, dict):
+            send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32602, "message": "invalid params"}})
             continue
         try:
             if method == "initialize":
@@ -892,7 +922,12 @@ def serve_mcp():
                 result = {"tools": tools()}
             elif method == "tools/call":
                 try:
-                    text, failed = call(params.get("name"), params.get("arguments") or {}), False
+                    arguments = params.get("arguments")
+                    if arguments is None:
+                        arguments = {}
+                    elif not isinstance(arguments, dict):
+                        raise Problem("tool arguments must be an object")
+                    text, failed = call(params.get("name"), arguments), False
                 except (Problem, sqlite3.Error, ValueError, TypeError) as e:
                     text, failed = f"The knowledge base could not be used: {e}", True
                 result = {"content": [{"type": "text", "text": text}], "isError": failed}
