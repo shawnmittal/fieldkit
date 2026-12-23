@@ -17,9 +17,12 @@ src_sg=$("$here/sg.sh" airgap)
 export AWS_REGION=$region
 ip=$(aws ec2 describe-instances --instance-ids "$iid" --query 'Reservations[0].Instances[0].PublicIpAddress' --output text)
 airgap=$("$here/sg.sh" airgap)
+revoke=0
+trap '[ "$revoke" = 1 ] && AWS_REGION=us-east-2 aws ec2 revoke-security-group-ingress --group-id "$src_sg" --ip-permissions "IpProtocol=tcp,FromPort=22,ToPort=22,IpRanges=[{CidrIp=$ip/32}]" > /dev/null 2>&1 || true' EXIT
 if [ "$region" = us-east-2 ]; then src=$src_priv; else
   src=$src_pub
   AWS_REGION=us-east-2 aws ec2 authorize-security-group-ingress --group-id "$src_sg" --ip-permissions "IpProtocol=tcp,FromPort=22,ToPort=22,IpRanges=[{CidrIp=$ip/32,Description=gemma-test-gpu}]" > /dev/null 2>&1 || true
+  revoke=1
 fi
 echo "GPU instance $iid at $ip ($region), bundle source $src"
 for i in $(seq 60); do ssh $SSH_OPTS ubuntu@"$ip" true 2>/dev/null && break; timeout 10 tail -f /dev/null || true; done
@@ -42,7 +45,7 @@ ssh-agent bash -c "ssh-add -q '$KEY_FILE' && ssh -A $SSH_OPTS ubuntu@$ip '
   r rocky@$src:/data/test /data/
   wait \$a; wait \$b; du -sh /data/fieldkit | cut -f1'"
 echo "copied in $(( $(date +%s) - t0 )) s"
-[ "$region" = us-east-2 ] || AWS_REGION=us-east-2 aws ec2 revoke-security-group-ingress --group-id "$src_sg" --ip-permissions "IpProtocol=tcp,FromPort=22,ToPort=22,IpRanges=[{CidrIp=$ip/32}]" > /dev/null
+[ "$region" = us-east-2 ] || { AWS_REGION=us-east-2 aws ec2 revoke-security-group-ingress --group-id "$src_sg" --ip-permissions "IpProtocol=tcp,FromPort=22,ToPort=22,IpRanges=[{CidrIp=$ip/32}]" > /dev/null; revoke=0; }
 
 aws ec2 modify-instance-attribute --instance-id "$iid" --groups "$airgap"
 ssh $SSH_OPTS ubuntu@"$ip" 'curl -sS -m 6 -o /dev/null https://checkip.amazonaws.com 2>&1 | head -1; curl -s -m 6 -o /dev/null https://checkip.amazonaws.com && echo "STILL ONLINE" || echo "outbound network: cut"

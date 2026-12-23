@@ -11,9 +11,13 @@
 # memory from nvidia-smi, stop it. Memory grows linearly with the context, so a size that
 # does not fit is extrapolated from the two largest that did.
 set -u
-B=$(cd "${1:?usage: gpu-memory.sh <bundle-dir> [model-id...]}" && pwd); shift
+unset CDPATH
+B=$(cd "${1:?usage: gpu-memory.sh <bundle-dir> [model-id...]}" && pwd) || exit 1; shift
 G=$B/fieldkit
-export FIELDKIT_STATE=${FIELDKIT_STATE:-$(mktemp -d)}
+own_state=0
+if [ -z "${FIELDKIT_STATE:-}" ]; then FIELDKIT_STATE=$(mktemp -d); own_state=1; fi
+export FIELDKIT_STATE
+trap '"$G" stop > /dev/null 2>&1; [ $own_state = 1 ] && rm -rf "$FIELDKIT_STATE"' EXIT
 IDS=${*:-$(FIELDKIT_MODEL= "$G" models 2>/dev/null | sed -n 's/^  \([a-z0-9][^ ]*\)  .*/\1/p')}
 "$G" stop > /dev/null 2>&1
 for id in $IDS; do

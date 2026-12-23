@@ -7,6 +7,7 @@
 # Needs a privileged container with the host /dev (loop mount) and, once, network access to install exfatprogs
 # in it; the test itself runs in a network namespace with only loopback.
 set -euo pipefail
+unset CDPATH
 cd "$(dirname "$0")/.."
 DOCKER=${DOCKER:-docker}
 BUNDLE=$(cd "${1:-dist/fieldkit-test}" && pwd)
@@ -23,6 +24,7 @@ $DOCKER run --rm --privileged -v /dev:/dev ${DOCKER_RUN_OPTS:-} -e ADD_OPTS="${A
     mkfs.exfat -L FIELDKIT /usb.img >/dev/null
     mkdir -p /media/usb /ws /home/u && chown $RUN_UID:$RUN_GID /ws /home/u
     mount -o loop,uid=$RUN_UID,gid=$RUN_GID,fmask=0022,dmask=0022,nosuid,nodev /usb.img /media/usb
+    trap "umount /media/usb 2>/dev/null || true" EXIT
     echo "copying the bundle to exFAT..."
     cp -r /src /media/usb/fieldkit && sync
     ln -s /media/usb/fieldkit /opt/fieldkit
