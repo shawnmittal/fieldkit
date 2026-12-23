@@ -193,9 +193,11 @@ def pack(blocks):
                 last = heading
     close()
     # A short tail reads better attached to the passage before it.
-    if len(chunks) > 1 and len(chunks[-1][1]) < 200 and len(chunks[-2][1]) + len(chunks[-1][1]) < MAXIMUM:
-        tail = chunks.pop()
-        chunks[-1][1] += "\n" + (f"[{tail[0]}] " if tail[0] != chunks[-1][0] and tail[0] else "") + tail[1]
+    if len(chunks) > 1 and len(chunks[-1][1]) < 200:
+        extra = "\n" + (f"[{chunks[-1][0]}] " if chunks[-1][0] != chunks[-2][0] and chunks[-1][0] else "") + chunks[-1][1]
+        if len(chunks[-2][1]) + len(extra) <= MAXIMUM:
+            chunks.pop()
+            chunks[-1][1] += extra
     return chunks
 
 
@@ -236,6 +238,8 @@ def load_qrank(path):
         for line in f:
             q = line.split(",", 1)[0]
             if q[:1] == "Q" and q[1:].isdigit():
+                if n == len(ids):
+                    ids = np.resize(ids, len(ids) * 2)
                 ids[n] = int(q[1:])
                 n += 1
     ids = ids[:n]
