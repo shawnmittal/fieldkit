@@ -1199,7 +1199,7 @@ cmd_kb() {
   [ -x "$PYTHON" ] || die "the Python runtime is missing from this folder"
   case $sub in
     list)
-      knowledge_py list
+      knowledge_py list || return $?
       [ -f "$EMBED_MODEL" ] || note "fieldkit: the embedding model (knowledge/embed.gguf) is missing; knowledge bases cannot be searched."
       ;;
     build|compact)
