@@ -411,8 +411,9 @@ def main():
             for i in range(3):
                 a[i] += s[i]
     stats["total"] = total
-    with open(stats_path, "w") as f:
+    with open(stats_path + ".tmp", "w") as f:
         json.dump(stats, f, indent=1)
+    os.replace(stats_path + ".tmp", stats_path)
     with open(os.path.join(args.out, "source.json"), "w") as f:
         json.dump({
             "title": "English Wikipedia",
