@@ -391,12 +391,18 @@ lock() {
   local tries=0 holder
   until mkdir "$RUN/lock" 2>/dev/null; do
     holder=$(cat "$RUN/lock/pid" 2>/dev/null)
+    # Startup can fail while holding the lock. Its EXIT trap needs it for cleanup.
+    [ "$holder" = "$$" ] && return 0
     if [ -n "$holder" ] && ! kill -0 "$holder" 2>/dev/null; then rm -rf "$RUN/lock"; continue; fi
     tries=$((tries + 1))
-    [ $tries -gt 300 ] && { rm -rf "$RUN/lock"; continue; }
+    if [ $tries -gt 300 ] && [ -z "$holder" ]; then
+      rm -f "$RUN/lock/pid" 2>/dev/null
+      rmdir "$RUN/lock" 2>/dev/null || die "cannot recover the lock in $RUN"
+      tries=0
+    fi
     sleep 0.2
   done
-  echo $$ > "$RUN/lock/pid"
+  echo $$ > "$RUN/lock/pid" || { unlock; die "cannot record the lock in $RUN"; }
 }
 unlock() { rm -rf "$RUN/lock"; }
 
