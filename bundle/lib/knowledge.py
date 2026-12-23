@@ -563,19 +563,9 @@ def build(args):
     if not os.path.exists(EMBED_MODEL):
         raise Problem(f"the embedding model is missing ({EMBED_MODEL})")
     embedder = Embedder()
-    new = not os.path.exists(args.db)
+    new = not os.path.exists(args.db) or os.path.getsize(args.db) == 0
     db = sqlite3.connect(args.db, isolation_level=None)
     if new:
-        db.execute("PRAGMA page_size = 16384")
-        db.executescript("""
-            BEGIN;
-            CREATE TABLE meta(key TEXT PRIMARY KEY, value) WITHOUT ROWID;
-            CREATE TABLE doc(id INTEGER PRIMARY KEY, title TEXT NOT NULL, n INTEGER NOT NULL, ref TEXT, body BLOB NOT NULL);
-            CREATE INDEX doc_title ON doc(title COLLATE NOCASE);
-            CREATE TABLE vec(id INTEGER PRIMARY KEY, n INTEGER NOT NULL, bits BLOB NOT NULL);
-            CREATE TABLE fine(id INTEGER PRIMARY KEY, v BLOB NOT NULL);
-            CREATE TABLE source(name TEXT PRIMARY KEY, lines INTEGER NOT NULL, complete INTEGER NOT NULL) WITHOUT ROWID;
-            COMMIT;""")
         meta = {"format": FORMAT, "title": os.path.basename(args.db)[:-3], "embed_model": "EmbeddingGemma 2",
                 "embed_size": os.path.getsize(EMBED_MODEL), "embed_sha256": file_sha256(EMBED_MODEL),
                 "dimensions": DIM, "fine": 0 if args.coarse else 1,
@@ -588,7 +578,18 @@ def build(args):
         if args.source:
             with open(args.source, encoding="utf-8") as f:
                 meta.update({k: v for k, v in json.load(f).items() if isinstance(v, (str, int, float))})
+        db.execute("PRAGMA page_size = 16384")
+        db.executescript("""
+            BEGIN;
+            CREATE TABLE meta(key TEXT PRIMARY KEY, value) WITHOUT ROWID;
+            CREATE TABLE doc(id INTEGER PRIMARY KEY, title TEXT NOT NULL, n INTEGER NOT NULL, ref TEXT, body BLOB NOT NULL);
+            CREATE INDEX doc_title ON doc(title COLLATE NOCASE);
+            CREATE TABLE vec(id INTEGER PRIMARY KEY, n INTEGER NOT NULL, bits BLOB NOT NULL);
+            CREATE TABLE fine(id INTEGER PRIMARY KEY, v BLOB NOT NULL);
+            CREATE TABLE source(name TEXT PRIMARY KEY, lines INTEGER NOT NULL, complete INTEGER NOT NULL) WITHOUT ROWID;
+            """)
         db.executemany("INSERT OR REPLACE INTO meta VALUES (?, ?)", meta.items())
+        db.execute("COMMIT")
     else:
         meta = dict(db.execute("SELECT key, value FROM meta"))
         if meta.get("format") != FORMAT:
