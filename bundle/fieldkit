@@ -1152,7 +1152,7 @@ cmd_ask() {
     args+=(--file "$f")
   done
   cd "$WORKSPACE" || exit 1
-  "$OPENCODE" "${args[@]}" ${PASS[@]+"${PASS[@]}"} "$question" < /dev/null
+  "$OPENCODE" "${args[@]}" ${PASS[@]+"${PASS[@]}"} -- "$question" < /dev/null
 }
 
 cmd_add() {
