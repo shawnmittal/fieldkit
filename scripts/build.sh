@@ -33,6 +33,9 @@ case $PROFILE in
   *) echo "unknown profile: $PROFILE" >&2; exit 1 ;;
 esac
 MODELS="${MODELS:-$PROFILE_MODELS}"
+set -f; _models=($MODELS); set +f
+[ ${#_models[@]} -gt 0 ] || { echo "MODELS must name at least one model" >&2; exit 1; }
+MODELS="${_models[*]}"
 MACOS="${MACOS:-1}"
 conf() { sed -n "s/^$2=//p" "models/$1.conf" | head -1; }   # conf ID KEY
 EMBED=embeddinggemma-2     # the embedding model behind knowledge search

@@ -22,7 +22,9 @@ while IFS=$'\t' read -r profile role repo rev file sha bytes; do
   if [ ! -f "$cached" ]; then
     echo ">> $repo/$file ($((bytes / 1000000)) MB)"
     # -C - resumes a partial download; the checksum below is what makes the result trustworthy
-    curl -fL --retry 5 --retry-delay 5 -C - -o "$cached.part" "$HF/$repo/resolve/$rev/$file"
+    if [ ! -f "$cached.part" ] || [ "$(stat -c %s "$cached.part")" -lt "$bytes" ]; then
+      curl -fL --retry 5 --retry-delay 5 -C - -o "$cached.part" "$HF/$repo/resolve/$rev/$file"
+    fi
     got=$(sha256sum "$cached.part" | cut -d' ' -f1)
     if [ "$got" != "$sha" ]; then
       echo "checksum mismatch for $file: expected $sha, got $got" >&2
