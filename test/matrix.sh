@@ -13,10 +13,12 @@
 set -u
 cd "$(dirname "$0")/.."
 DOCKER=${DOCKER:-docker}
-BUNDLE=$(cd "${1:-dist/fieldkit-test}" && pwd); shift || true
+BUNDLE=$(cd "${1:-dist/fieldkit-test}" && pwd) || exit 1
+[ -x "$BUNDLE/fieldkit" ] || { echo "No launcher in $BUNDLE" >&2; exit 1; }
+shift || true
 IMAGES=("$@")
 [ ${#IMAGES[@]} -gt 0 ] || IMAGES=(rockylinux:8 rockylinux:9 ubuntu:20.04 ubuntu:24.04 debian:12 opensuse/leap:15.6 fedora:43)
-WORK=$(mktemp -d)
+WORK=$(mktemp -d) || exit 1
 RO= TMPFS=/tmp:noexec
 [ "${BUNDLE_RO:-0}" = 1 ] && RO=:ro TMPFS=/tmp:exec
 rc=0
