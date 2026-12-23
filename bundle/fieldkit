@@ -20,6 +20,7 @@
 #                                 embedding model that searches them (embed.gguf)
 #   state/                        created on first run: sessions, logs, temporary files
 set -u
+unset CDPATH
 
 if [ -z "${BASH_VERSION:-}" ]; then echo "fieldkit: run this with bash: bash fieldkit" >&2; exit 1; fi
 
@@ -354,7 +355,7 @@ Set FIELDKIT_STATE to a directory you can write to, on a filesystem that is not 
 
 pick_workspace() {
   if [ -z "$WORKSPACE" ]; then
-    WORKSPACE=$PWD
+    WORKSPACE=$(cd -P "$PWD" && pwd) || WORKSPACE=$PWD
     # Started from inside the bundle (double-click, or cd to the USB drive): keep the user's
     # files apart from the program files.
     case $WORKSPACE/ in "$BUNDLE"/*)
