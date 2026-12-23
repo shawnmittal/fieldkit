@@ -26,6 +26,7 @@ if [ -z "${BASH_VERSION:-}" ]; then echo "fieldkit: run this with bash: bash fie
 note() { printf '%s\n' "$*" >&2; }
 die()  { [ "${GPU_LIBS_MINE:-}" = 1 ] && drop_gpu_libs; printf 'fieldkit: %s\n' "$*" >&2; exit 1; }
 
+unset CDPATH
 self=${BASH_SOURCE[0]}
 while [ -L "$self" ]; do
   target=$(readlink "$self")
@@ -342,7 +343,7 @@ Set FIELDKIT_STATE to a directory you can write to, on a filesystem that is not 
     STATE_EPHEMERAL=1
   fi
   mkdir -p "$STATE" 2>/dev/null || die "cannot create the state directory $STATE (set FIELDKIT_STATE to a writable directory)"
-  STATE=$(cd -P "$STATE" && pwd)
+  STATE=$(cd -P -- "$STATE" && pwd) || die "cannot enter the state directory $STATE"
   RUN=$STATE/run
   mkdir -p "$RUN/sessions" "$STATE/logs" "$STATE/tmp" "$STATE/config/opencode" "$STATE/data" "$STATE/cache" "$STATE/xdg-state" \
     || die "cannot write to $STATE"
@@ -363,7 +364,7 @@ pick_workspace() {
     esac
   fi
   [ -d "$WORKSPACE" ] || die "no such directory: $WORKSPACE"
-  WORKSPACE=$(cd -P "$WORKSPACE" && pwd)
+  WORKSPACE=$(cd -P -- "$WORKSPACE" && pwd) || die "cannot enter the workspace $WORKSPACE"
 }
 
 # ----------------------------------------------------------------------------- small tools
