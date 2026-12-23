@@ -797,7 +797,11 @@ start_server() {
   pid=$!
   ( umask 077
     printf 'pid=%s\nport=%s\nkey=%s\nruntime=%s\ndevice=%s\ngpu_libs=%s\nstarted=%s\nmodel=%s\nfit=%s\n' \
-      "$pid" "$PORT" "$KEY" "$RUNTIME" "$DEVICE" "${GPU_LIBS_MINE:+$GPU_LIBS}" "$(date +%s)" "$MODEL_ID" "$FIT" > "$SERVER_FILE" )
+      "$pid" "$PORT" "$KEY" "$RUNTIME" "$DEVICE" "${GPU_LIBS_MINE:+$GPU_LIBS}" "$(date +%s)" "$MODEL_ID" "$FIT" > "$SERVER_FILE" ) || {
+    kill "$pid" 2>/dev/null
+    rm -f "$SERVER_FILE"
+    die "cannot record the server in $SERVER_FILE"
+  }
   STARTED=1
   GPU_LIBS_MINE=   # the link directory now belongs to the server's record; stop_server removes it
 }
@@ -971,7 +975,11 @@ start_embed() {
   pid=$!
   ( umask 077
     printf 'pid=%s\nport=%s\nkey=%s\nruntime=%s\ndevice=%s\ngpu_libs=%s\nstarted=%s\nmodel=%s\nmode=%s\nslots=%s\n' \
-      "$pid" "$PORT" "$KEY" "$RUNTIME" "$DEVICE" "${GPU_LIBS_MINE:+$GPU_LIBS}" "$(date +%s)" _embed "$1" "$slots" > "$SERVER_FILE" )
+      "$pid" "$PORT" "$KEY" "$RUNTIME" "$DEVICE" "${GPU_LIBS_MINE:+$GPU_LIBS}" "$(date +%s)" _embed "$1" "$slots" > "$SERVER_FILE" ) || {
+    kill "$pid" 2>/dev/null
+    rm -f "$SERVER_FILE"
+    die "cannot record the server in $SERVER_FILE"
+  }
 }
 
 # ensure_embed [build]: sets EMBED_URL, EMBED_KEY and EMBED_SLOTS, starting the embedding
