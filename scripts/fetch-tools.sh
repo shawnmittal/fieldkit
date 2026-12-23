@@ -17,6 +17,9 @@ fetch() {  # name url sha256
     local got; got=$(sha256sum "$f.part" | cut -d' ' -f1)
     [ "$got" = "$3" ] || { echo "checksum mismatch for $1: expected $3, got $got" >&2; rm -f "$f.part"; exit 1; }
     mv "$f.part" "$f"
+  elif [ "$(sha256sum "$f" | cut -d' ' -f1)" != "$3" ]; then
+    echo "checksum mismatch for cached $1; delete $f and run again" >&2
+    exit 1
   fi
   echo "$f"
 }
