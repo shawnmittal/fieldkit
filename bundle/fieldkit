@@ -324,7 +324,7 @@ scratch_dir() {
   for base in "${XDG_RUNTIME_DIR:-}" "$mac" /tmp /var/tmp /dev/shm; do
     [ -n "$base" ] && [ -d "$base" ] && [ -w "$base" ] || continue
     dir=$base/fieldkit-$(id -u)
-    mkdir -p "$dir" 2>/dev/null && [ -O "$dir" ] && chmod 700 "$dir" 2>/dev/null && can_exec_in "$dir" && { echo "$dir"; return 0; }
+    mkdir -p "$dir" 2>/dev/null && [ ! -L "$dir" ] && [ -O "$dir" ] && chmod 700 "$dir" 2>/dev/null && can_exec_in "$dir" && { echo "$dir"; return 0; }
   done
   return 1
 }
@@ -480,10 +480,17 @@ nvidia_libdir() {
 # removes the links another is using. GPU_LIBS_MINE=1 while this process still has to remove it.
 GPU_LIBS= GPU_LIBS_MINE= GPU_LIBS_TAG=x
 make_gpu_libs() {
-  local src=$1 dir f n=0
-  for dir in "$RUN/gpu-libs-$GPU_LIBS_TAG" "${XDG_RUNTIME_DIR:-/tmp}/fieldkit-gpu-libs-$(id -u)-$GPU_LIBS_TAG"; do
-    rm -rf "$dir" 2>/dev/null
-    mkdir -p "$dir" 2>/dev/null || continue
+  local src=$1 base dir f n=0
+  [ "${GPU_LIBS_MINE:-}" = 1 ] && drop_gpu_libs
+  for base in .state "${XDG_RUNTIME_DIR:-}" /tmp /var/tmp; do
+    if [ "$base" = .state ]; then
+      dir=$RUN/gpu-libs-$GPU_LIBS_TAG
+      rm -rf "$dir" 2>/dev/null
+      mkdir -p "$dir" 2>/dev/null || continue
+    else
+      [ -n "$base" ] && [ -d "$base" ] && [ -w "$base" ] || continue
+      dir=$(mktemp -d "$base/fieldkit-gpu-libs-XXXXXX" 2>/dev/null) || continue
+    fi
     n=0
     for f in "$src"/libcuda.so* "$src"/libnvidia*.so* "$src"/libnvcuvid.so*; do
       [ -e "$f" ] || continue
