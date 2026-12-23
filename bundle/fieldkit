@@ -1062,11 +1062,11 @@ $mcp
     "local": {
       "name": "This machine",
       "package": "@opencode/ai/providers/openai-compatible",
-      "settings": { "baseURL": "$BASE_URL", "apiKey": "$KEY", "timeout": false, "headerTimeout": false, "chunkTimeout": false },
+      "settings": { "baseURL": $(json_str "$BASE_URL"), "apiKey": $(json_str "$KEY"), "timeout": false, "headerTimeout": false, "chunkTimeout": false },
       "compatibility": { "reasoningField": "reasoning_content" },
       "models": {
         "model": {
-          "name": "$name",
+          "name": $(json_str "$name"),
           "limit": { "context": $CTX, "output": $out },
           "capabilities": { "tools": true, "input": [$input] }
         }
