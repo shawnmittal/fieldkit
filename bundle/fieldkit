@@ -865,7 +865,7 @@ ensure_server() {
     stop_server   # clears what a server that died left behind
     start_server
   fi
-  echo "$MODEL_ID" > "$RUN/sessions/$SESSION_PID"
+  echo "$MODEL_ID" > "$RUN/sessions/$SESSION_PID" || die "cannot register the session in $RUN"
   unlock
   wait_ready || exit 1
   BASE_URL=http://127.0.0.1:$PORT/v1
@@ -904,8 +904,8 @@ session_end() {
   [ -z "${FIELDKIT_SERVER_URL:-}" ] && [ $mine = 0 ] && stop_server
   # The embedding server serves every session; it goes with the last one.
   if [ $live = 0 ]; then local SERVER_FILE=$RUN/server-_embed; stop_server; fi
-  unlock
   [ $live = 0 ] && rm -rf "$STATE/tmp"/* "$STATE/tmp"/.[!.]* 2>/dev/null
+  unlock
   return 0
 }
 
@@ -1110,6 +1110,10 @@ begin_session() {
   trap 'session_end' EXIT
   trap 'exit 130' INT
   trap 'exit 143' TERM HUP
+  # Conversion and remote sessions use shared temp files even without a local model.
+  lock
+  echo _workspace > "$RUN/sessions/$SESSION_PID" || die "cannot register the session in $RUN"
+  unlock
 }
 
 # ----------------------------------------------------------------------------- commands
