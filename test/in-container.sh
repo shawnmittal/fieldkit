@@ -26,7 +26,14 @@ has() { # has NAME PATTERN FILE
 }
 # After a session the servers must be gone. (Not checked when host-check.sh holds the model
 # server open between the steps, KEEP_SERVER=1: reloading it from a slow drive takes minutes.)
-gone() { [ "${KEEP_SERVER:-0}" = 1 ] && return 0; "$G" status > status.out 2>&1; has "$1" 'not running' status.out; }
+gone() {
+  [ "${KEEP_SERVER:-0}" = 1 ] && return 0
+  if "$G" status > status.out 2>&1 && ! grep -q 'server running' status.out; then
+    has "$1" '^Model server not running' status.out
+  else
+    flunk "$1"; cat status.out
+  fi
+}
 cd "${WS:-/ws}" || exit 1
 before=$(places)
 # A bundle built with the "tiny" profile carries a toy model: everything runs, but what the
@@ -126,7 +133,6 @@ if [ -f "$B/knowledge/sample.db" ]; then
     has "agent runs the search the model asks for"      'FINAL: \[1\] Vellamo Point' ask-kb.out
     has "agent passes the passages back to the model"   '31 metres tall' ask-kb.out
     gone "embedding server stopped after the session"
-    if [ "${KEEP_SERVER:-0}" != 1 ] && grep -q 'Knowledge search' status.out; then flunk "embedding server still running"; fi
   fi
 fi
 
