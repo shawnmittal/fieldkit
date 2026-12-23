@@ -564,7 +564,6 @@ def build(args):
         raise Problem(f"the embedding model is missing ({EMBED_MODEL})")
     embedder = Embedder()
     new = not os.path.exists(args.db) or os.path.getsize(args.db) == 0
-    db = sqlite3.connect(args.db, isolation_level=None)
     if new:
         meta = {"format": FORMAT, "title": os.path.basename(args.db)[:-3], "embed_model": "EmbeddingGemma 2",
                 "embed_size": os.path.getsize(EMBED_MODEL), "embed_sha256": file_sha256(EMBED_MODEL),
@@ -577,7 +576,12 @@ def build(args):
                 "created": time.strftime("%Y-%m-%d")}
         if args.source:
             with open(args.source, encoding="utf-8") as f:
-                meta.update({k: v for k, v in json.load(f).items() if isinstance(v, (str, int, float))})
+                source = json.load(f)
+                for key in ("title", "snapshot", "source", "license", "license_url", "attribution", "cite"):
+                    if isinstance(source.get(key), str):
+                        meta[key] = source[key]
+    db = sqlite3.connect(args.db, isolation_level=None)
+    if new:
         db.execute("PRAGMA page_size = 16384")
         db.executescript("""
             BEGIN;
