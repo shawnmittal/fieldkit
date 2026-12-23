@@ -579,7 +579,7 @@ def build(args):
             with open(args.source, encoding="utf-8") as f:
                 source = json.load(f)
                 for key in ("title", "snapshot", "source", "license", "license_url", "attribution", "cite"):
-                    if isinstance(source.get(key), str):
+                    if isinstance(source.get(key), (str, int, float)):
                         meta[key] = source[key]
     db = sqlite3.connect(args.db, isolation_level=None)
     if new:

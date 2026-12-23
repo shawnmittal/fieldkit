@@ -388,6 +388,11 @@ port_free() { ! (exec 2>/dev/null; exec 9<>"/dev/tcp/127.0.0.1/$1") ; }
 
 random_hex() { od -An -N"$1" -tx1 /dev/urandom 2>/dev/null | tr -d ' \n'; }
 
+pid_cmdline() {
+  if [ -r "/proc/$1/cmdline" ]; then tr '\0' ' ' < "/proc/$1/cmdline" 2>/dev/null
+  else ps -o command= -p "$1" 2>/dev/null; fi
+}
+
 lock() {
   local tries=0 holder
   until mkdir "$RUN/lock" 2>/dev/null; do
@@ -396,7 +401,9 @@ lock() {
     [ "$holder" = "$$" ] && return 0
     if [ -n "$holder" ] && ! kill -0 "$holder" 2>/dev/null; then rm -rf "$RUN/lock"; continue; fi
     tries=$((tries + 1))
-    if [ $tries -gt 300 ] && [ -z "$holder" ]; then
+    # After a minute: a lock with no owner, or whose pid now belongs to some other program (a drive
+    # pulled while locked, then used on another machine), is a leftover.
+    if [ $tries -gt 300 ] && { [ -z "$holder" ] || case $(pid_cmdline "$holder") in *fieldkit*) false ;; esac; }; then
       rm -f "$RUN/lock/pid" 2>/dev/null
       rmdir "$RUN/lock" 2>/dev/null || die "cannot recover the lock in $RUN"
       tries=0
@@ -415,13 +422,11 @@ server_get() {  # value of a key in the server file
 }
 
 server_alive() {
-  local pid cmdline
+  local pid
   pid=$(server_get pid) || return 1
   [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null || return 1
   # Guard against a recycled pid after a reboot or crash.
-  if [ -r "/proc/$pid/cmdline" ]; then cmdline=$(tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null)
-  else cmdline=$(ps -o command= -p "$pid" 2>/dev/null); fi
-  case $cmdline in *llama-server*) return 0 ;; esac
+  case $(pid_cmdline "$pid") in *llama-server*) return 0 ;; esac
   return 1
 }
 

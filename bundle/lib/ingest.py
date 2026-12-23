@@ -270,10 +270,16 @@ def gather(arguments, docs):
 def write_document(target, text):
     # A failed write must leave the previous document intact. Never follow a
     # pre-existing output or .part symlink, or share a temporary file across adds.
-    f = tempfile.NamedTemporaryFile(dir=os.path.dirname(target), mode="w", encoding="utf-8", delete=False)
+    f = tempfile.NamedTemporaryFile(dir=os.path.dirname(target), prefix=".fieldkit-", mode="w", encoding="utf-8", delete=False)
     try:
         with f:
             f.write(text)
+        umask = os.umask(0)
+        os.umask(umask)
+        try:
+            os.chmod(f.name, 0o666 & ~umask)    # temporary files are private; documents are not
+        except OSError:
+            pass                                # exFAT and NTFS have no modes to set
         os.replace(f.name, target)
     except BaseException:
         os.unlink(f.name)
