@@ -24,7 +24,7 @@ unset CDPATH
 
 if [ -z "${BASH_VERSION:-}" ]; then echo "fieldkit: run this with bash: bash fieldkit" >&2; exit 1; fi
 
-note() { printf '%s\n' "$*" >&2; }
+note() { [ "${QUIET_NOTE:-0}" = 1 ] || printf '%s\n' "$*" >&2; }
 die()  { [ "${GPU_LIBS_MINE:-}" = 1 ] && drop_gpu_libs; [ "${LOCK_MINE:-0}" = 1 ] && unlock; printf 'fieldkit: %s\n' "$*" >&2; exit 1; }
 
 self=${BASH_SOURCE[0]}
@@ -258,6 +258,7 @@ done
 
 case $ACCEL in auto|cpu|gpu|cuda12|cuda13|metal) ;; *) die "FIELDKIT_ACCEL must be auto, cpu, gpu, cuda12, cuda13 or metal" ;; esac
 case $HITS$KB_LIMIT in *[!0-9]*) die "-n and --limit take a number" ;; esac
+case ${FIELDKIT_THREADS:-} in ''|[1-9]|[1-9][0-9]*) ;; *) die "FIELDKIT_THREADS must be a number" ;; esac
 
 # ----------------------------------------------------------------------------- preflight
 
@@ -585,7 +586,7 @@ probe_accel() {
     if [ "${FIELDKIT_GPU:-}" = all ]; then
       DEVICE= DEVICE_DESC="all GPUs"
     elif [ -n "${FIELDKIT_GPU:-}" ]; then
-      DEVICE=CUDA$FIELDKIT_GPU
+      DEVICE=CUDA${FIELDKIT_GPU#[Cc][Uu][Dd][Aa]}
       while read -r name total free desc; do [ "$name" = "$DEVICE" ] && best_free=$free DEVICE_DESC="$desc, $((free / 1024)) of $((total / 1024)) GiB free"; done <<< "$gpus"
       [ -n "$DEVICE_DESC" ] || die "FIELDKIT_GPU=$FIELDKIT_GPU: no such GPU. Available:"$'\n'"$gpus"
     else
@@ -1301,7 +1302,7 @@ cmd_models() {
   trap '[ "${GPU_LIBS_MINE:-}" = 1 ] && drop_gpu_libs' EXIT
   trap 'exit 130' INT
   trap 'exit 143' TERM HUP
-  probe_accel 2>/dev/null
+  QUIET_NOTE=1 probe_accel
   rec=$(recommend)
   echo "Models in this folder, and how each would run here: on the $(describe_accel)"
   echo
@@ -1426,10 +1427,9 @@ cmd_doctor() {
     else
       echo "  nvidia       no driver loaded"
     fi
-    ACCEL=${FIELDKIT_ACCEL:-auto}
-    ( probe_accel 2>/dev/null; rec=$(recommend)
-      pick_accel 2>/dev/null; echo "  will use     $(describe_accel)"
-      [ "$RUNTIME" = cpu ] && [ -n "$WHY_CPU" ] && { [ -n "$DRIVER" ] || [ $OS = macos ]; } && echo "               because $WHY_CPU"
+    ( QUIET_NOTE=1 probe_accel; rec=$(recommend)
+      QUIET_NOTE=1 pick_accel; echo "  will use     $(describe_accel)"
+      [ "$RUNTIME" = cpu ] && [ -n "$WHY_CPU" ] && { [ -n "$DRIVER" ] || [ $OS = macos ] || [ "$ACCEL" != auto ]; } && echo "               because $WHY_CPU"
       warn_memory 2>&1 | sed -e 's/^fieldkit: /               WARNING: /;t' -e 's/^          /               /'
       case $RUNTIME:$(model_fit "$MODEL_ID") in
         cpu:*) ;;
@@ -1438,7 +1438,7 @@ cmd_doctor() {
         *:part)  echo "               $MODEL_NAME fits there only in part; the rest of it would run on the CPU" ;;
       esac
       [ -n "$rec" ] && [ "$rec" != "$MODEL_ID" ] && echo "  recommended  $(model_name "$rec") suits this machine better  (fieldkit -m $rec, or: fieldkit use $rec)"
-      drop_gpu_libs )
+      drop_gpu_libs ) || ok=0
     runtime_cmd cpu
     env -u LD_PRELOAD -u LD_LIBRARY_PATH "${RT_CMD[@]}" --version >/dev/null 2>&1 \
       && echo "  runtime      ok" || { echo "  runtime      FAILED to start"; ok=0; }
